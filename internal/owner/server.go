@@ -1,0 +1,174 @@
+package owner
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"io"
+	"net/http"
+	"rochain/internal/integrity"
+	"sync"
+	"time"
+)
+
+const Host = "127.0.0.1:18742"
+const Path = "/rochain/admin"
+
+//go:embed web/*
+var web embed.FS
+
+type console struct {
+	db             *pgxpool.Pool
+	key            [32]byte
+	mu             sync.Mutex
+	token          string
+	expires, reset time.Time
+	attempts       int
+}
+
+func Handler(db *pgxpool.Pool, digest [32]byte) http.Handler { return &console{db: db, key: digest} }
+func (c *console) authenticate(w http.ResponseWriter, r *http.Request, route string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if route == "login" {
+		if now.After(c.reset) {
+			c.reset = now.Add(time.Minute)
+			c.attempts = 0
+		}
+		if c.attempts >= 10 {
+			w.WriteHeader(429)
+			return false
+		}
+		var in struct{ Code string }
+		if decode(r, &in) == nil && len(in.Code) >= 32 {
+			sum := sha256.Sum256([]byte(in.Code))
+			if subtle.ConstantTimeCompare(sum[:], c.key[:]) == 1 {
+				c.attempts = 0
+				c.token = rand.Text() + rand.Text()
+				c.expires = now.Add(30 * time.Minute)
+				json.NewEncoder(w).Encode(map[string]string{"token": c.token})
+				return false
+			}
+		}
+		c.attempts++
+		w.WriteHeader(401)
+		return false
+	}
+	if c.token == "" || !now.Before(c.expires) || subtle.ConstantTimeCompare([]byte("Bearer "+c.token), []byte(r.Header.Get("Authorization"))) != 1 {
+		w.WriteHeader(401)
+		return false
+	}
+	if route == "logout" {
+		c.token = ""
+		w.WriteHeader(204)
+		return false
+	}
+	return true
+}
+func decode(r *http.Request, v any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return invalid
+	}
+	return nil
+}
+func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	if r.Host != Host || r.URL.RawPath != "" || r.URL.RawQuery != "" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method == "GET" {
+		var name string
+		switch r.URL.Path {
+		case Path, Path + "/":
+			name = "index.html"
+			h.Set("Content-Type", "text/html; charset=utf-8")
+		case Path + "/app.js":
+			name = "app.js"
+			h.Set("Content-Type", "text/javascript")
+		case Path + "/style.css":
+			name = "style.css"
+			h.Set("Content-Type", "text/css")
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		data, _ := web.ReadFile("web/" + name)
+		w.Write(data)
+		return
+	}
+	if r.Method != "POST" || r.Header.Get("Origin") != "http://"+Host || r.Header.Get("Content-Type") != "application/json" {
+		w.WriteHeader(403)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	h.Set("Content-Type", "application/json")
+	route := r.URL.Path
+	if len(route) <= len(Path)+1 || route[:len(Path)+1] != Path+"/" {
+		w.WriteHeader(404)
+		return
+	}
+	route = route[len(Path)+1:]
+	if !c.authenticate(w, r, route) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	var q request
+	if decode(r, &q) != nil {
+		w.WriteHeader(400)
+		return
+	}
+	var out any
+	var err error
+	if route == "economies" {
+		var list []byte
+		err = c.db.QueryRow(ctx, "SELECT coalesce(json_agg(economy_id ORDER BY economy_id),'[]') FROM economies WHERE environment='development'").Scan(&list)
+		out = json.RawMessage(list)
+	} else {
+		var allowed bool
+		if q.Economy == "" || c.db.QueryRow(ctx, "SELECT environment='development' FROM economies WHERE economy_id=$1", q.Economy).Scan(&allowed) != nil || !allowed {
+			w.WriteHeader(403)
+			return
+		}
+		switch route {
+		case "snapshot":
+			out, err = c.read(ctx, q)
+		case "check":
+			err = integrity.Check(ctx, c.db, q.Economy)
+			if err == nil {
+				err = c.verifyStreams(ctx, q.Economy)
+			}
+			out = map[string]bool{"verified": err == nil}
+		case "change":
+			out, err = c.change(ctx, q)
+		default:
+			w.WriteHeader(404)
+			return
+		}
+	}
+	if err != nil {
+		if err == invalid {
+			w.WriteHeader(409)
+		} else {
+			w.WriteHeader(503)
+		}
+		return
+	}
+	json.NewEncoder(w).Encode(out)
+}

@@ -1,0 +1,1225 @@
+<roblox version="4">
+  <Item class="ServerScriptService" referent="0">
+    <Properties>
+      <string name="Name">ServerScriptService</string>
+    </Properties>
+    <Item class="Script" referent="1">
+      <Properties>
+        <string name="Name">Exchange</string>
+        <token name="RunContext">0</token>
+        <string name="Source"><![CDATA[local http=game:GetService("HttpService")
+local players=game:GetService("Players")
+local preview=require(script.Parent.Preview)
+local gateway=require(script.Parent.Gateway)
+-- Only a trusted host may supply a configured player client.
+local client=nil
+assert(client or game:GetService("RunService"):IsStudio(),"Preview is Studio-only")
+local sessions={}
+local remote=Instance.new("RemoteFunction")
+remote.Name="Exchange"
+local function guid() return http:GenerateGUID(false) end
+local function process(p,s,verb,arg,extra)
+    if not s.api then
+        s.api=if client then gateway(client,tostring(p.UserId),function(v)return http:JSONDecode(v)end) else preview()
+    end
+    if verb=="load" then
+        if s.pending then
+            local r=s.api.recover(s.pending)
+            if r.status~="committed" and r.status~="rejected" then return {status="pending"} end
+            s.pending=nil
+        end
+        local cursor=if arg=="next" then s.nextCursor else "0"
+        if not cursor then return {status="end"} end
+        local filter=if extra and extra:match("^[%w_%-]+$") then extra else "all"
+        local state=s.api.load(cursor,filter)
+        s.nextCursor=if #state.offers==10 then state.offers[10].cursor else nil
+        s.snapshot=state
+        s.ticket=nil
+        s.offline=false
+        state.more=s.nextCursor~=nil
+        return state
+    end
+    if not s.snapshot or s.offline or s.pending then return {status="read only"} end
+    if verb=="confirm" then
+        local t=s.ticket
+        if not t or t.id~=arg or os.clock()>=t.untilTime then return {status="expired"} end
+        s.ticket=nil
+        s.pending=t.id
+        local result=s.api.submit(t.id,t.verb,t.terms)
+        if result.status=="committed" or result.status=="rejected" then s.pending=nil end
+        return {status=result.status,code=result.code}
+    end
+    local terms,action,fee,price,history
+    if verb=="list" then
+        for _,item in s.snapshot.inventory do
+            if item.item~=arg then continue end
+            if not extra or not extra:match("^[1-9]%d?%d?%d?$") then break end
+            local q=s.api.quote(item.definition,item.item)
+            if not q or tonumber(extra)<tonumber(q.minimum) or tonumber(extra)>tonumber(q.maximum) then break end
+            action,price="place",extra
+            terms={item=arg,definition=item.definition,trait=q.trait or item.trait or "v1",version=item.version,
+                side="exact",quantity="1",price=price,policy=q.policy,ttl="3600"}
+            fee=math.floor(tonumber(price)*tonumber(q.bps)/10000)
+        end
+    elseif verb=="select" then
+        for _,o in s.snapshot.offers do
+            if o.order~=arg or o.side~="exact" then continue end
+            price=o.price
+            action=if o.mine=="true" then "cancel" else "buy"
+            terms=if action=="buy" then {order=o.order,item=o.item,policy=o.policy,price=o.price} else {order=o.order}
+            fee=math.floor(tonumber(price)*tonumber(o.bps)/10000)
+            history=s.api.history(o.item)
+        end
+    end
+    if not action then return {status="Unavailable or invalid price"} end
+    local id=guid()
+    s.ticket={id=id,verb=action,terms=terms,untilTime=os.clock()+30}
+    return {ticket=id,action=action,price=price,fee=fee,history=history}
+end
+remote.OnServerInvoke=function(p,verb,arg,extra)
+    for _,v in {verb,arg,extra} do if type(v)~="string" or #v>64 then return {status="denied"} end end
+    local s=sessions[p] or {}
+    sessions[p]=s
+    if s.busy then return {status="pending"} end
+    s.busy=true
+    local ok,result=pcall(process,p,s,verb,arg,extra)
+    s.busy=false
+    if not ok then s.offline=true;return {status="read only"} end
+    return result
+end
+players.PlayerRemoving:Connect(function(p)
+    local s=sessions[p]
+    if s and s.api then s.api.close() end
+    sessions[p]=nil
+end)
+remote.Parent=game:GetService("ReplicatedStorage")
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="2">
+      <Properties>
+        <string name="Name">Gateway</string>
+        <string name="Source"><![CDATA[-- The same session interface is used by the offline Studio preview.
+return function(client,actor,decode)
+    assert(client.open(actor):await().status=="ok")
+    local bag=assert(client.inventory(actor))
+    assert(bag.join({},{}))
+    local function page(view,cursor,filter)
+        local r=client.market(actor,"page","read",{view=view,cursor=cursor or "0",filter=filter or "all"}):await()
+        assert(r.status=="ok")
+        return decode(r.data.rows),r.data.asOf
+    end
+    return {
+        load=function(cursor,filter)
+            assert(bag.sync())
+            local balance=client.balance(actor):await()
+            assert(balance.status=="ok")
+            local offers,stamp=page("browse",cursor,filter)
+            local activity=page("activity")
+            local inventory={}
+            for _,item in bag.list() do
+                table.insert(inventory,{item=item.instanceId,definition=item.definitionId,serial=item.serial,version=item.version})
+            end
+            return {offers=offers,activity=activity,inventory=inventory,balance=balance.data.available,stamp=stamp}
+        end,
+        history=function(id) return page("history","0",id) end,
+        quote=function(_,id) return page("quote","0",id)[1] end,
+        submit=function(op,verb,terms)
+            return client.market(actor,verb,op,terms):await()
+        end,
+        recover=function(op) return client.recover(actor,op):await() end,
+        close=function() client.forget(actor) end,
+    }
+end
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="3">
+      <Properties>
+        <string name="Name">Preview</string>
+        <string name="Source"><![CDATA[-- Disposable counterparties. No game data, secrets or network.
+return function()
+    local offers,activity,inventory,done={},{},{},{}
+    local balance=1250
+    local function offer(name,serial,price,mine)
+        return {definition=name,item=name..serial,serial=tostring(serial),price=tostring(price),mine=mine,
+            order="lot"..serial,side="exact",supply="250",version="1",trait="v1",policy="1_1_",bps="0",expiry=tostring(os.time()+3600)}
+    end
+    offers={offer("Sky Shard",184,1000,"false"),offer("Tide Pearl",72,240,"false"),offer("Sunstone",16,650,"false")}
+    inventory={offer("Frost Opal",42,300,"true")}
+    return {
+        load=function(_,filter)
+            local rows={}
+            for _,o in offers do if filter=="all" or o.definition:lower():find(filter:lower(),1,true) then table.insert(rows,o) end end
+            return {offers=rows,activity=activity,inventory=inventory,balance=tostring(balance),stamp=tostring(os.time()),demo=true}
+        end,
+        quote=function()return {policy="1_1_",bps="0",minimum="2",maximum="9999"} end,
+        history=function()return {} end,
+        submit=function(op,verb,t)
+            if done[op] then return done[op] end
+            task.wait(0.4)
+            local source=if verb=="place" then inventory else offers
+            for i,o in source do
+                if o.item==t.item or (t.order and o.order==t.order) then
+                    if verb=="buy" and balance<tonumber(o.price) then return {status="rejected",code="INSUFFICIENT_FUNDS"} end
+                    table.remove(source,i)
+                    if verb=="place" then
+                        o.price=t.price
+                        o.order=op
+                        table.insert(offers,o)
+                    else
+                        o.mine="true"
+                        if verb=="buy" then balance-=tonumber(o.price) end
+                        table.insert(inventory,o)
+                    end
+                    table.insert(activity,1,{direction=verb,item=o.definition.." #"..o.serial,price=o.price})
+                    done[op]={status="committed"}
+                    return done[op]
+                end
+            end
+            return {status="rejected",code="STALE_TERMS"}
+        end,
+        recover=function(op)return done[op] or {status="pending"} end,
+        close=function()end,
+    }
+end
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="4">
+      <Properties>
+        <string name="Name">RoChain</string>
+        <string name="Source"><![CDATA[--!strict
+local RunService=game:GetService("RunService")
+assert(RunService:IsServer() and script:IsDescendantOf(game:GetService("ServerScriptService")),
+    "RoChain must run in ServerScriptService")
+local Core=require(script.Core)
+local Queue=require(script.Queue)
+local Http=require(script.Http)
+local rng=Random.new()
+local runtime={task=task,clock=os.clock,random=function() return rng:NextNumber() end}
+
+export type Result=Core.Result
+export type Handle=Core.Handle
+export type Client=Core.Client
+export type Config=Http.Config
+
+local RoChain={Game=require(script.Game),Boundary=require(script.Boundary)}
+function RoChain.new(config:Config,options:Queue.Options?):Client
+    local send=Http.new(config,game:GetService("HttpService"),tostring(game.GameId),game.JobId)
+    return Core.new(config.role,send,options or {},runtime)
+end
+function RoChain.mock(send:Core.Transport,options:Queue.Options?):Client
+    return Core.new("player",send,options or {},runtime)
+end
+return table.freeze(RoChain)
+]]></string>
+      </Properties>
+      <Item class="ModuleScript" referent="5">
+        <Properties>
+          <string name="Name">Boundary</string>
+          <string name="Source"><![CDATA[--!strict
+local Core = if script then require(script.Parent.Core) else require("./Core")
+
+-- One server-authored button per player. The client only echoes an opaque
+-- ticket. The operation ID, actor, amount and action come from server state.
+local Boundary = {}
+type Ticket = {token:string, operation:string, amount:string, expires:number, handle:Core.Handle?}
+function Boundary.new(client:Core.Client,clock:()->number)
+    local tickets:{[string]:Ticket}={}
+    local function offer(actor:string,token:string,operation:string,amount:string)
+        local existing=tickets[actor]
+        if existing and existing.handle then
+            local prior=existing.handle:poll()
+            if not prior or prior.status=="pending" then return false end
+        end
+        tickets[actor]={token=token,operation=operation,amount=amount,expires=clock()+30}
+        return true
+    end
+    local function confirm(actor:string,payload:any):Core.Handle?
+        if type(payload)~="table" or getmetatable(payload)~=nil then return nil end
+        if rawget(payload,"action")~="Confirm" or type(rawget(payload,"ticket"))~="string" then return nil end
+        if #payload.ticket>64 then return nil end
+        for k in payload do if k~="action" and k~="ticket" then return nil end end
+        local t=tickets[actor]
+        if not t or payload.ticket~=t.token or clock()>=t.expires or t.handle then return nil end
+        t.handle=client.submit(actor,t.operation,"Reserve",{amount=t.amount})
+        return t.handle
+    end
+    return {
+        offer=offer, confirm=confirm,
+        forget=function(actor:string)
+            tickets[actor]=nil
+            client.forget(actor)
+        end,
+    }
+end
+return Boundary
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="6">
+        <Properties>
+          <string name="Name">Core</string>
+          <string name="Source"><![CDATA[--!strict
+local Inventory = if script then require(script.Parent.Inventory) else require("./Inventory")
+local Queue = if script then require(script.Parent.Queue) else require("./Queue")
+type Fields = {[string]:string}
+export type Result = Queue.Result
+export type Handle = Queue.Handle
+export type Action = "Reserve" | "Release" | "Issue" | "Sink" | "Mint" | "Burn" | "Increment"
+export type Role = "player" | "issuer"
+export type Request = {method:string, path:string, body:Fields?, session:string?}
+export type Transport = (request:Request) -> (number, any, number?)
+export type Client = {
+    open: (actor:string) -> Handle,
+    market: (actor:string,verb:string,op:string,body:Fields)->Handle,
+    balance: (actor:string) -> Handle,
+    submit: (actor:string, operationId:string, action:Action, fields:Fields) -> Handle,
+    recover: (actor:string, operationId:string) -> Handle,
+    forget: (actor:string) -> (),
+    inventory: (actor:string) -> typeof(Inventory.new(nil::any,nil::any,nil::any,nil::any))?,
+    metrics: () -> {[string]:number},
+}
+local routes: {[string]:{string}} = {
+    Reserve = {"player","coins/reserve/","amount"},
+    Release = {"player","coins/release/","holdId"},
+    Increment = {"player","counter/","amount"},
+    Issue = {"issuer","coins/issue/","amount"},
+    Sink = {"issuer","coins/sink/","amount"},
+    Mint = {"issuer","assets/mint/","definitionId","definitionVersion","sourceEvent","rewardSlot"},
+    Burn = {"issuer","assets/burn/","definitionId","instanceId","expectedVersion"},
+}
+
+local function id(v:any):boolean
+    return type(v)=="string" and #v>=1 and #v<=64 and string.match(v,"^[%w_%-]+$")~=nil
+end
+local function decimal(v:any, ceiling:string, zero:boolean?):boolean
+    if type(v)~="string" then return false end
+    if zero and v=="0" then return true end
+    if #v>#ceiling or (#v==#ceiling and v>ceiling) then return false end
+    return string.match(v,"^[1-9]%d*$")~=nil
+end
+local int64="9223372036854775807"
+local maxCoin="9007199254740991"
+
+local function intent(role:Role,action:Action,input:any):(Fields?, string?)
+    local route=routes[action]
+    if not route or route[1]~=role or type(input)~="table" or getmetatable(input)~=nil then return nil,nil end
+    local body:Fields={}
+    local terms={action :: string}
+    for i=3,#route do
+        local field=route[i]
+        local v=rawget(input,field)
+        if field=="amount" then
+            if not decimal(v, if action=="Increment" then int64 else maxCoin) then return nil,nil end
+        elseif field=="definitionVersion" or field=="rewardSlot" or field=="expectedVersion" then
+            if not decimal(v,int64) then return nil,nil end
+        elseif not id(v) then return nil,nil end
+        body[field]=v
+        table.insert(terms,v)
+    end
+    for k in input do if body[k]==nil then return nil,nil end end
+    return table.freeze(body),table.concat(terms,"/")
+end
+
+local function malformed():(Result,boolean)
+    return {status="error",code="MALFORMED"},true
+end
+
+-- Project only recognized fields. Never echo remote error messages or raw bodies.
+local function receipt(raw:any,op:string,action:Action?,body:Fields?):(Result,boolean)
+    if raw.operationId~=op or not id(raw.transactionId) then return malformed() end
+    local fields:Fields={operationId=op,transactionId=raw.transactionId}
+    if raw.status=="rejected" then
+        if not id(raw.code) then return malformed() end
+        return {status="rejected",code=raw.code,data=fields},false
+    end
+    if raw.status~="committed" then return malformed() end
+    if not action and raw.market~=nil then
+        if not id(raw.market) or not id(raw.state) then return malformed() end
+        for _,key in {"market","state","order","item","total","net","fee"} do
+            if raw[key]~=nil then
+                if not id(raw[key]) then return malformed() end
+                fields[key]=raw[key]
+            end
+        end
+    elseif action=="Increment" or (not action and raw.value~=nil) then
+        if not decimal(raw.value,"1000000") then return malformed() end
+        fields.value=raw.value
+    elseif action=="Mint" or action=="Burn" or (not action and raw.instanceId~=nil) then
+        if not id(raw.instanceId) or not id(raw.definitionId) or not decimal(raw.version,int64) then return malformed() end
+        if body and raw.definitionId~=body.definitionId then return malformed() end
+        if raw.custody=="held" and (action==nil or action=="Mint") then
+            if not decimal(raw.serial,int64) or not decimal(raw.definitionVersion,int64)
+                or (body and raw.definitionVersion~=body.definitionVersion) then return malformed() end
+            fields.serial,fields.definitionVersion=raw.serial,raw.definitionVersion
+        elseif raw.custody~="burned" or action=="Mint" or (body and raw.instanceId~=body.instanceId) then
+            return malformed()
+        end
+        fields.definitionId,fields.instanceId,fields.version,fields.custody=raw.definitionId,raw.instanceId,raw.version,raw.custody
+    else
+        if raw.currency~="COIN" or not decimal(raw.amount,maxCoin) then return malformed() end
+        if body and body.amount and raw.amount~=body.amount then return malformed() end
+        if action=="Reserve" and raw.holdId~=op then return malformed() end
+        if action=="Release" and body and raw.holdId~=body.holdId then return malformed() end
+        if raw.holdId~=nil and not id(raw.holdId) then return malformed() end
+        fields.currency,fields.amount="COIN",raw.amount
+        if raw.holdId then fields.holdId=raw.holdId end
+    end
+    return {status="committed",data=fields},false
+end
+
+local function response(status:number,raw:any,kind:string,op:string?,action:Action?,body:Fields?):(Result,boolean)
+    if status==429 then return {status="error",code="RATE_LIMITED"},true end
+    if status==408 or status>=500 then return {status="error",code="RETRY_LATER"},true end
+    if status==404 and kind=="receipt" then return {status="pending",code="UNKNOWN_OUTCOME"},false end
+    if status==403 then return {status="error",code="RESTRICTED"},false end
+    if status==409 then return {status="error",code="INTENT_CONFLICT"},false end
+    if status==400 or status==413 then return {status="error",code="INVALID_REQUEST"},false end
+    if type(raw)~="table" then return malformed() end
+    if kind=="open" then
+        if status~=201 or not id(raw.session) or #raw.session~=43 then return malformed() end
+        return {status="ok"},false
+    end
+    if status~=200 then return malformed() end
+    if kind=="balance" then
+        if raw.currency~="COIN" or not decimal(raw.available,maxCoin,true) or not decimal(raw.held,maxCoin,true) then
+            return malformed()
+        end
+        return {status="ok",data={currency="COIN",available=raw.available,held=raw.held}},false
+    end
+    return receipt(raw,op :: string,action,body)
+end
+
+local Core={}
+function Core.new(role:Role,send:Transport,options:Queue.Options,runtime:any):Client
+    assert(role=="player" or role=="issuer","unknown role")
+    local queue=Queue.new(options,runtime)
+    local bags:{[string]:any}={}
+    local sessions:{[string]:{token:string?}}={}
+    local function request(actor:string,kind:string,op:string?,action:Action?,args:Fields?):Handle
+        if not decimal(actor,int64) or (op~=nil and not id(op)) then return queue.immediate("INVALID_REQUEST",nil) end
+        local slot=sessions[actor]
+        local path,method,priority,signature=kind,"GET",3,kind
+        local body:Fields?=nil
+        local write=kind=="write"
+        if kind=="open" then
+            if not slot then slot={};sessions[actor]=slot end
+            path,method,priority,body="sessions","POST",2,{userId=actor}
+        elseif not slot or not slot.token then return queue.immediate("NO_SESSION",op)
+        elseif kind=="balance" then path="coins"
+        elseif kind=="receipt" then
+            if not op then return queue.immediate("INVALID_REQUEST",nil) end
+            path,priority="receipts/"..op,1
+        else
+            if not op or not action then return queue.immediate("INVALID_REQUEST",nil) end
+            local normalized,terms=intent(role,action,args)
+            if not normalized or not terms then return queue.immediate("INVALID_REQUEST",op) end
+            body,signature=normalized,terms
+            path,method,priority=routes[action][2]..op,"POST",2
+        end
+        local session=slot :: {token:string?}
+        local key=actor.."/"..kind.."/"..(op or "")
+        local function run(deadline:number)
+            if sessions[actor]~=session then return {status="error",code="NO_SESSION"},false,nil end
+            local status,raw,waitFor=send({
+                method=method,path=path,body=body,
+                session=if kind=="open" then nil else session.token,
+            })
+            local result,retry=response(status,raw,kind,op,action,body)
+            if kind=="open" and result.status=="ok" and sessions[actor]==session and runtime.clock()<deadline then
+                bags[actor]=nil
+                session.token=raw.session
+            end
+            return result,retry,waitFor
+        end
+        return queue.submit(key,signature,priority,write,op,run)
+    end
+    local function market(actor:string,verb:string,op:string,input:Fields):Handle
+        local slot=sessions[actor]
+        if role~="player" or not slot or not slot.token or not id(op)
+            or not table.find({"page","place","cancel","buy","seen"},verb) then
+            return queue.immediate("INVALID_REQUEST",op)
+        end
+        local data=table.freeze(table.clone(input))
+        local terms={}
+        for key,value in data do
+            if not id(key) or not id(value) then return queue.immediate("INVALID_REQUEST",op) end
+            table.insert(terms,key.."="..value)
+        end
+        table.sort(terms)
+        local signature=verb.."/"..table.concat(terms,"/")
+        local token=slot.token
+        local function run()
+            if sessions[actor]~=slot or token~=slot.token then return {status="error",code="NO_SESSION"},false,nil end
+            local status,raw,delay=send({method="POST",path="market/"..verb.."/"..op,body=data,session=token})
+            if verb=="page" and status==200 then
+                if type(raw)=="table" and type(raw.rows)=="string" and decimal(raw.asOf,int64) then
+                    return {status="ok",data={rows=raw.rows,asOf=raw.asOf}},false,nil
+                end
+                return {status="error",code="MALFORMED"},false,nil
+            end
+            local r,retry=response(status,raw,"write",op,nil,nil)
+            if r.status=="committed" and (not r.data or r.data.market~=verb) then
+                return {status="error",code="MALFORMED"},true,nil
+            end
+            return r,retry,delay
+        end
+        local read=verb=="page"
+        return queue.submit(actor.."/market/"..(if read then signature else op),signature,if read then 3 else 2,not read,op,run)
+    end
+    local function inventory(actor:string)
+        local slot=sessions[actor]
+        if role~="player" or not slot or not slot.token then return nil end
+        if bags[actor] then return bags[actor] end
+        local token=slot.token
+        local function valid() return sessions[actor]==slot and slot.token==token end
+        local function call(verb:string,body:Fields)
+            local op=body.operationId
+            local key=actor.."/inventory/"..verb.."/"..(body.instanceId or body.cursor).."/"..(op or "")
+            local function run()
+                if not valid() then return {status="error",code="NO_SESSION"},false,nil end
+                local status,raw,waitFor=send({method="POST",path="inventory/"..verb,session=token,body=body})
+                if status==200 and verb~="reward" and type(raw)=="table" then
+                    return {status="ok",data=raw},false,nil
+                end
+                local result,retry=response(status,raw,"write",op,"Increment",nil)
+                return result,retry,waitFor
+            end
+            return queue.submit(key,body.leaseId or token,2,true,op,run):await()
+        end
+        bags[actor]=Inventory.new(call,valid,runtime.clock,function(op)
+            return request(actor,"receipt",op):await()
+        end)
+        return bags[actor]
+    end
+    return table.freeze({
+        market=market,inventory=inventory,
+        open=function(actor:string) return request(actor,"open",nil,nil,nil) end,
+        balance=function(actor:string) return request(actor,"balance",nil,nil,nil) end,
+        recover=function(actor:string,op:string) return request(actor,"receipt",op,nil,nil) end,
+        submit=function(actor:string,op:string,action:Action,args:Fields) return request(actor,"write",op,action,args) end,
+        forget=function(actor:string) sessions[actor]=nil;bags[actor]=nil end,
+        metrics=queue.metrics,
+    })
+end
+return Core
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="7">
+        <Properties>
+          <string name="Name">Game</string>
+          <string name="Source"><![CDATA[-- The host owns ordinary progress and a separate durable grant journal.
+-- put must insert once or compare all terms. finish must be idempotent.
+local Game={}
+function Game.new(player,issuer,store,actor)
+    local bag
+    local online=false
+    local function reconcile()
+        local ok,rows=pcall(store.pending,actor)
+        if not ok or not rows then return false end
+        for op,terms in rows do
+            local r=player.recover(actor,op):await()
+            -- Replay the original terms to detect a source-ID collision even
+            -- when a receipt already exists for this actor.
+            if r.status=="pending" or r.status=="committed" then
+                r=issuer.submit(actor,op,"Mint",terms):await()
+            end
+            if r.status~="committed" or not r.data or r.data.definitionId~=terms.definitionId
+                or r.data.definitionVersion~=terms.definitionVersion or not r.data.instanceId then return false end
+            local saved,done=pcall(store.finish,actor,op,r.data.instanceId)
+            if not saved or not done then return false end
+        end
+        return true
+    end
+    local function load(saved)
+        online=false
+        if player.open(actor):await().status~="ok" or issuer.open(actor):await().status~="ok" then return nil end
+        if not reconcile() then return nil end
+        bag=player.inventory(actor)
+        local state=bag.join({},saved)
+        online=state~=nil
+        return state
+    end
+    local function loot(op,terms)
+        if not online then return "blocked" end
+        online=false
+        local ok,written=pcall(store.put,actor,op,table.clone(terms))
+        if not ok or not written then return "blocked" end
+        online=reconcile() and bag.sync()
+        return if online then "committed" else "pending"
+    end
+    return {
+        loot=loot,load=load,reconnect=load,
+        equip=function(id) return online and bag.equip(id) end,
+        use=function(id) return online and bag.use(id) end,
+        release=function(id) return bag and bag.release(id) end,
+        maintain=function() return if online then bag.maintain() else 0 end,
+        save=function(slots)
+            if not online then return nil end
+            local items,refs=bag.list(),{}
+            for _,id in slots do if items[id] then table.insert(refs,id) end end
+            return refs
+        end,
+        readOnly=function() return not online end,
+        disconnect=function() online=false;player.forget(actor);issuer.forget(actor) end,
+    }
+end
+return Game
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="8">
+        <Properties>
+          <string name="Name">Http</string>
+          <string name="Source"><![CDATA[--!strict
+local Core = if script then require(script.Parent.Core) else require("./Core")
+local Http = {}
+export type Config = {
+    origin:string,
+    economy:string,
+    secretName:string,
+    role:Core.Role,
+}
+
+local function id(s:string):boolean
+    return type(s)=="string" and #s>=1 and #s<=64 and s:match("^[%w_%-]+$")~=nil
+end
+
+-- Only trusted construction code supplies the origin and Roblox service.
+function Http.new(config:Config,service:any,universe:string,server:string):Core.Transport
+    assert(config.origin:match("^https://[%w%.%-]+$") and #config.origin<=255,"HTTPS hostname required")
+    assert(id(config.economy) and id(server) and universe:match("^[1-9]%d*$"),"invalid binding")
+    assert(id(config.secretName),"invalid secret name")
+    local auth=service:GetSecret(config.secretName):AddPrefix("Bearer ")
+    local root=config.origin.."/v1/economies/"..config.economy.."/"
+    return function(request:Core.Request)
+        local headers:any={
+            Authorization=auth,
+            ["X-RoChain-Environment"]="development",
+            ["X-RoChain-Universe"]=universe,
+            ["X-RoChain-Server"]=server,
+        }
+        if request.session then headers["X-RoChain-Session"]=request.session end
+        local options:any={Url=root..request.path,Method=request.method,Headers=headers}
+        if request.body then
+            options.Body=service:JSONEncode(request.body)
+            assert(#options.Body<=1024,"request too large")
+            headers["Content-Type"]="application/json"
+        end
+        local reply=service:RequestAsync(options)
+        local retryAfter=nil
+        for name,value in reply.Headers or {} do
+            if string.lower(name)=="retry-after" then retryAfter=tonumber(value) end
+        end
+        local raw=nil
+        if reply.StatusCode>=200 and reply.StatusCode<300 and type(reply.Body)=="string" and #reply.Body<=8192 then
+            local ok,decoded=pcall(service.JSONDecode,service,reply.Body)
+            if ok then raw=decoded end
+        end
+        return reply.StatusCode,raw,retryAfter
+    end
+end
+return Http
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="9">
+        <Properties>
+          <string name="Name">Inventory</string>
+          <string name="Source"><![CDATA[--!strict
+-- Server-owned cache. Persist references only. No saved entry confers use.
+local Inventory={}
+type Fields={[string]:string}
+type Item={instanceId:string,definitionId:string,version:string,serial:string}
+type Lease={id:string,untilTime:number}
+local function id(x:any):boolean
+    return type(x)=="string" and #x<=64 and x:match("^[%w_%-]+$")~=nil
+end
+local function positive(x:any):boolean
+    return type(x)=="string" and #x<=19 and x:match("^[1-9]%d*$")~=nil
+end
+local function nextCursor(value:string):string
+    local prefix=value:gsub("9+$","")
+    local tail=string.rep("0",#value-#prefix)
+    if prefix=="" then return "1"..tail end
+    return prefix:sub(1,-2)..tostring((tonumber(prefix:sub(-1))::number) + 1)..tail
+end
+
+function Inventory.new(call:(string,Fields)->any,valid:()->boolean,clock:()->number,recover:(string)->any)
+    local items:{[string]:Item}={}
+    local leases:{[string]:Lease}={}
+    local busy:{[string]:boolean}={}
+    local generation:string?=nil
+    local cursor="0"
+    local ready=false
+    local joining=false
+    local function apply(page:any,snapshot:boolean):boolean
+        if not valid() or type(page)~="table" or page.base~=cursor or not positive(page.generation)
+            or (generation and page.generation~=generation) or type(page.items)~="string"
+            or (page.more~="0" and page.more~="1") then return false end
+        local rows=if page.items=="" then {} else page.items:split(",")
+        if #rows>32 or (page.more=="1" and #rows~=32) then return false end
+        local changed:{[string]:Item|boolean}={}
+        local after=cursor
+        for _,row in rows do
+            local parts=row:split(":")
+            local key,def,v,s=parts[1],parts[2],parts[3],parts[4]
+            if #parts~=4 or not id(key) then return false end
+            if def=="" and v=="0" and s=="0" then changed[key]=false
+            elseif id(def) and positive(v) and positive(s) then
+                changed[key]=table.freeze({instanceId=key,definitionId=def,version=v,serial=s})
+            else return false end
+            after=nextCursor(after)
+        end
+        if snapshot then
+            if page.cursor~="0" and not positive(page.cursor) then return false end
+            if generation and cursor~=page.cursor then return false end
+            after=page.cursor
+        elseif after~=page.cursor then return false end
+        for key,item in changed do
+            if not item or not items[key] or items[key].version~=item.version then leases[key]=nil end
+            items[key]=item or nil
+        end
+        generation,cursor=page.generation,after
+        return true
+    end
+    local function fetch(first:boolean):boolean
+        local last=""
+        repeat
+            local fields:Fields={cursor=cursor}
+            if first and last~="" then fields.after=last end
+            local reply=call(if not first then "sync" elseif last=="" then "join" else "page",fields)
+            if reply.status~="ok" or not apply(reply.data,first) then return false end
+            if reply.data.more=="0" then
+                if not first or last=="" then return true end
+                -- Catch changes made between snapshot pages before exposing items.
+                first=false
+            elseif first then
+                local tail=reply.data.items:match("([^,]+)$"):match("^([^:]+)")
+                if not id(tail) or tail==last then return false end
+                last=tail
+            end
+        until not valid()
+        return false
+    end
+    local function join(pending:{string},saved:{string})
+        if joining or generation or not valid() then return nil end
+        joining=true
+        local receipts={}
+        for _,op in pending do receipts[op]=recover(op) end
+        if not fetch(true) then
+            generation,cursor=nil,"0"
+            table.clear(items)
+            joining=false
+            return nil
+        end
+        ready=true
+        local refs={}
+        for _,key in saved do if items[key] then table.insert(refs,key) end end
+        return {references=refs,receipts=receipts}
+    end
+    local function usable(key:string):boolean
+        local l=leases[key]
+        return ready and valid() and l~=nil and items[key]~=nil and clock()<l.untilTime
+    end
+    local function change(key:string,verb:string):boolean
+        local item,old=items[key],leases[key]
+        local start=clock()
+        if not ready or not valid() or not item or busy[key] then return false end
+        if verb=="equip" then
+            if usable(key) then return false end
+        elseif not old or (verb=="renew" and not usable(key)) then return false end
+        busy[key]=true
+        -- Unequip locally before yielding. A lost release waits for safe expiry.
+        if verb=="release" then leases[key]=nil end
+        local fields:Fields={instanceId=key}
+        if verb=="equip" then fields.expectedVersion=item.version else fields.leaseId=old.id end
+        local reply=call(verb,fields)
+        busy[key]=nil
+        local data=reply.data
+        if not valid() or reply.status~="ok" or not data then
+            if reply.code=="RESTRICTED" and old then old.untilTime=0 end
+            return false
+        end
+        if verb=="release" then return data.released==old.id end
+        if not items[key] or items[key].version~=item.version or data.instanceId~=key
+            or data.generation~=generation or data.seconds~="30" or not id(data.leaseId)
+            or (verb=="renew" and (data.leaseId~=old.id or leases[key]~=old or clock()>=old.untilTime))
+            or clock()>=start+25 then return false end
+        leases[key]={id=data.leaseId,untilTime=start+25}
+        return true
+    end
+    -- Invoke from the server's periodic maintenance task, never on the use path.
+    local function maintain()
+        local renewed=0
+        for key,l in table.clone(leases) do
+            if leases[key]==l and usable(key) and l.untilTime-clock()<=10 and change(key,"renew") then
+                renewed+=1
+            end
+        end
+        return renewed
+    end
+    return table.freeze({
+        maintain=maintain,
+        join=join,
+        sync=function() return ready and valid() and fetch(false) end,
+        list=function() return if ready and valid() then table.clone(items) else {} end,
+        equip=function(key:string) return change(key,"equip") end,
+        renew=function(key:string) return change(key,"renew") end,
+        release=function(key:string) return change(key,"release") end,
+        use=usable,
+        reward=function(key:string,op:string)
+            if not usable(key) or not id(op) then return {status="error",code="NO_LEASE"} end
+            local current=leases[key]
+            local result=call("reward",{instanceId=key,leaseId=current.id,operationId=op})
+            if result.code=="RESTRICTED" and leases[key]==current then current.untilTime=0 end
+            return result
+        end,
+    })
+end
+return Inventory
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="10">
+        <Properties>
+          <string name="Name">Mock</string>
+          <string name="Source"><![CDATA[--!strict
+local Core = if script then require(script.Parent.Core) else require("./Core")
+local Mock = {}
+
+-- A transport double. Records safe request shapes only, never session headers.
+function Mock.new(respond:(Core.Request,number)->(number,any,number?))
+    local calls:{{path:string,method:string}}={}
+    return {
+        calls=calls,
+        send=function(req:Core.Request)
+            table.insert(calls,{path=req.path,method=req.method})
+            return respond(req,#calls)
+        end,
+    }
+end
+return Mock
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="11">
+        <Properties>
+          <string name="Name">Queue</string>
+          <string name="Source"><![CDATA[--!strict
+-- The scheduler owns all physical calls for this server credential, including retries.
+local Queue = {}
+
+export type Result = {
+    status: "ok" | "committed" | "rejected" | "pending" | "error",
+    code: string?,
+    data: {[string]: string}?,
+}
+export type Handle = {
+    operationId: string?,
+    poll: (self: Handle) -> Result?,
+    await: (self: Handle) -> Result,
+}
+export type Options = {
+    concurrency: number?,
+    capacity: number?,
+    timeout: number?,
+    attempts: number?,
+    backoff: number?,
+    callsPerMinute: number?,
+}
+export type Attempt = (number) -> (Result, boolean, number?)
+type Job = {
+    key: string, intent: string, priority: number, write: boolean,
+    handle: Handle, finish: (Result) -> (), deadline: number,
+    attempts: number, uncertain: boolean, sent: boolean, run: Attempt,
+}
+
+local function option(value: number?, default: number, low: number, high: number, integer: boolean?): number
+    local n = value or default
+    assert(n >= low and n <= high and (not integer or n % 1 == 0), "invalid queue setting")
+    return n
+end
+
+function Queue.new(options: Options, runtime: any)
+    local task, clock, random = runtime.task, runtime.clock, runtime.random
+    local concurrency = option(options.concurrency, 4, 1, 16, true)
+    local capacity = option(options.capacity, 64, concurrency, 512, true)
+    local timeout = option(options.timeout, 6, 0.01, 60)
+    local attempts = option(options.attempts, 3, 1, 5, true)
+    local backoff = option(options.backoff, 0.2, 0.001, 5)
+    local budget = option(options.callsPerMinute, 100, 1, 500, true)
+    local stats = {
+        calls = 0, retries = 0, coalesced = 0, duplicates = 0, throttled = 0,
+        timeouts = 0, malformed = 0, dropped = 0, pending = 0, active = 0, peak = 0,
+    }
+    local jobs: {[string]: Job} = {}
+    local ready: {Job} = {}
+    local starts: {number} = {}
+
+    local function promise(operationId: string?): (Handle, (Result) -> ())
+        local value: Result? = nil
+        local waiters: {thread} = {}
+        local handle: Handle = {
+            operationId = operationId,
+            poll = function() return value end,
+            await = function()
+                if value then return value end
+                table.insert(waiters, coroutine.running())
+                return coroutine.yield()
+            end,
+        }
+        local function resolve(result: Result)
+            if value then return end
+            if result.data then table.freeze(result.data) end
+            value = table.freeze(result)
+            for _, waiter in waiters do
+                if coroutine.status(waiter) == "suspended" then task.defer(waiter, value) end
+            end
+            table.clear(waiters)
+        end
+        return table.freeze(handle), resolve
+    end
+
+    local function immediate(code: string, op: string?): Handle
+        local handle, resolve = promise(op)
+        resolve({status = "error", code = code})
+        return handle
+    end
+
+    local function finish(job: Job, result: Result)
+        if jobs[job.key] ~= job then return end
+        jobs[job.key] = nil
+        stats.pending -= 1
+        local pos = table.find(ready, job)
+        if pos then table.remove(ready, pos) end
+        if job.write and job.uncertain and result.status ~= "committed" and result.status ~= "rejected" then
+            result = {status = "pending", code = "UNKNOWN_OUTCOME"}
+        end
+        job.finish(result)
+    end
+
+    local function expire(job: Job)
+        if jobs[job.key] ~= job then return end
+        stats.timeouts += 1
+        if job.sent then job.uncertain = true end
+        finish(job, {status = "error", code = "DEADLINE"})
+    end
+
+    local pump: () -> ()
+    local function enqueue(job: Job)
+        if jobs[job.key] ~= job then return end
+        -- Stable FIFO inside each priority. Retries yield their slot during backoff.
+        local at = #ready + 1
+        while at > 1 and ready[at - 1].priority > job.priority do at -= 1 end
+        table.insert(ready, at, job)
+        task.defer(pump)
+    end
+
+    local function dispatch(job: Job)
+        local ok, result, retry, retryAfter = pcall(job.run,job.deadline)
+        stats.active -= 1
+        job.sent = false
+        task.defer(pump)
+        if jobs[job.key] ~= job then return end
+        if clock() >= job.deadline then
+            job.uncertain = true
+            expire(job)
+            return
+        end
+        if not ok then
+            result, retry, retryAfter = {status = "error", code = "TRANSPORT"}, true, nil
+        end
+        if result.code == "MALFORMED" then stats.malformed += 1 end
+        if result.code == "RATE_LIMITED" then stats.throttled += 1 end
+        if retry and result.code ~= "RATE_LIMITED" then job.uncertain = true end
+        if retry and job.attempts < attempts then
+            local delay = math.max(retryAfter or 0, backoff * 2^(job.attempts-1) * (0.5 + random()*0.5))
+            if clock()+delay < job.deadline then
+                task.delay(delay, enqueue, job)
+                return
+            end
+        end
+        finish(job, result)
+    end
+
+    pump = function()
+        while stats.active < concurrency and #ready > 0 do
+            local job = table.remove(ready, 1) :: Job
+            local now = clock()
+            while starts[1] and now-starts[1] >= 60 do table.remove(starts, 1) end
+            if now >= job.deadline then
+                expire(job)
+            elseif #starts >= budget then
+                stats.dropped += 1
+                finish(job, {status = "error", code = "LOCAL_BUDGET"})
+            else
+                table.insert(starts, now)
+                job.attempts += 1
+                job.sent = true
+                if job.attempts > 1 then stats.retries += 1 end
+                stats.calls += 1
+                stats.active += 1
+                stats.peak = math.max(stats.peak, stats.active)
+                task.spawn(dispatch, job)
+            end
+        end
+    end
+
+    local function submit(key: string, intent: string, priority: number, write: boolean, op: string?, run: Attempt): Handle
+        local existing = jobs[key]
+        if existing then
+            if existing.intent ~= intent then return immediate("INTENT_CONFLICT", op) end
+            if write then stats.duplicates += 1 else stats.coalesced += 1 end
+            return existing.handle
+        end
+        if stats.pending >= capacity then
+            stats.dropped += 1
+            return immediate("QUEUE_FULL", op)
+        end
+        local handle, resolve = promise(op)
+        local job: Job = {
+            key = key, intent = intent, priority = priority, write = write,
+            handle = handle, finish = resolve, deadline = clock()+timeout, attempts = 0,
+            uncertain = false, sent = false, run = run,
+        }
+        jobs[key] = job
+        stats.pending += 1
+        task.delay(timeout, expire, job)
+        enqueue(job)
+        return handle
+    end
+    return {submit = submit, immediate = immediate, metrics = function() return table.clone(stats) end}
+end
+
+return Queue
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="StarterGui" referent="12">
+    <Properties>
+      <string name="Name">StarterGui</string>
+    </Properties>
+    <Item class="ScreenGui" referent="13">
+      <Properties>
+        <string name="Name">Exchange</string>
+        <bool name="ResetOnSpawn">false</bool>
+      </Properties>
+      <Item class="LocalScript" referent="14">
+        <Properties>
+          <string name="Name">Terminal</string>
+          <string name="Source"><![CDATA[local gui=script.Parent
+-- Dedicated menu, without movement controls over the mobile buttons.
+task.spawn(function()
+    local module=game:GetService("Players").LocalPlayer.PlayerScripts:WaitForChild("PlayerModule",5)
+    if module then require(module):GetControls():Disable() end
+end)
+local remote=game:GetService("ReplicatedStorage"):WaitForChild("Exchange")
+local input=game:GetService("UserInputService")
+local nav=game:GetService("GuiService")
+local function color(hex)return Color3.fromHex(hex)end
+local ink,base,card,mint,white,muted="0E1823","142432","1E3447","71F3C3","F4FAFF","B3CAD8"
+local function box(parent,kind,bg,h)
+    local o=Instance.new(kind)
+    o.Size=UDim2.new(1,0,0,h)
+    o.BorderSizePixel=0
+    o.BackgroundColor3=color(bg or ink)
+    o.BackgroundTransparency=if bg then 0 else 1
+    if bg then Instance.new("UICorner",o).CornerRadius=UDim.new(0,10) end
+    o.Parent=parent
+    return o
+end
+local function label(p,t,size,fg,x,w)
+    local o=box(p,"TextLabel",nil,0)
+    o.Size=UDim2.new(w or 1,-12,1,0)
+    o.Position=UDim2.new(x or 0,8,0,0)
+    o.Text=t
+    o.Font=Enum.Font.GothamMedium
+    o.TextSize=size
+    o.TextColor3=color(fg or white)
+    o.TextXAlignment=Enum.TextXAlignment.Left
+    o.TextWrapped=true
+    return o
+end
+local function button(p,t,fn,bg)
+    local b=box(p,"TextButton",bg or card,44)
+    b.Text=t;b.TextSize=14;b.Font=Enum.Font.GothamBold
+    b.TextColor3=color(if bg==mint then ink else white)
+    b.Activated:Connect(fn)
+    return b
+end
+local shell=box(gui,"Frame",ink,0)
+shell.Size=UDim2.fromScale(.95,.94)
+shell.AnchorPoint=Vector2.new(.5,.5)
+shell.Position=UDim2.fromScale(.5,.5)
+Instance.new("UISizeConstraint",shell).MaxSize=Vector2.new(720,610)
+local function strip(y,h)
+    local row=box(shell,"Frame",nil,h)
+    row.Size=UDim2.new(1,-28,0,h);row.Position=UDim2.fromOffset(14,y)
+    return row
+end
+local header=strip(5,42)
+label(header,"ROCHAIN",21,mint,0,.52).Font=Enum.Font.GothamBold
+local wallet=label(header,"",15,white,.52,.48)
+wallet.TextXAlignment=Enum.TextXAlignment.Right
+local tabs=strip(49,40)
+local sc=box(shell,"ScrollingFrame",nil,0)
+sc.Size=UDim2.new(1,-28,1,-142);sc.Position=UDim2.fromOffset(14,98)
+sc.CanvasSize=UDim2.new();sc.AutomaticCanvasSize=Enum.AutomaticSize.Y
+sc.ScrollBarThickness=3;sc.ScrollBarImageColor3=color(mint)
+local layout=Instance.new("UIListLayout",sc)
+layout.Padding=UDim.new(0,8);layout.SortOrder=Enum.SortOrder.LayoutOrder
+local footer=strip(0,40);footer.Position=UDim2.new(0,14,1,-42)
+local note=label(footer,"Connecting…",12,muted,0,.71)
+local busy,offline=false,true
+local data={offers={},activity={},inventory={}}
+local tab,filter,cheap="Browse","",false
+local render,refresh
+local function invoke(...)
+    if busy then return nil end
+    busy=true;note.Text="Pending…"
+    local start=os.clock()
+    local ok,r=pcall(remote.InvokeServer,remote,...)
+    busy=false
+    print("RoChain UI",select(1,...),math.floor((os.clock()-start)*1000),"ms")
+    if not ok or r.status=="read only" or r.status=="pending" or r.status=="error" then
+        offline=true
+        note.Text=if ok and r.status=="pending" then "Pending · refresh to recover" else "Read only · retry refresh"
+        return nil
+    end
+    note.Text=r.code or r.status or "Ready"
+    return r
+end
+local function clear()
+    for _,o in sc:GetChildren() do if o~=layout then o:Destroy() end end
+    sc.CanvasPosition=Vector2.zero
+end
+local function line(t,fg,h)
+    return label(box(sc,"Frame",nil,h or 34),t,14,fg or muted)
+end
+local function entry(placeholder,initial)
+    local b=box(sc,"TextBox",base,44)
+    b.Font=Enum.Font.GothamMedium;b.TextSize=15;b.TextColor3=color(white)
+    b.PlaceholderText=placeholder;b.PlaceholderColor3=color(muted)
+    b.Text=initial;b.ClearTextOnFocus=false
+    return b
+end
+local function focus(b)
+    if input.GamepadEnabled then nav.SelectedObject=b end
+end
+local function confirm(o,r)
+    if not r or not r.ticket then return end
+    clear()
+    line("COLLECTIBLE PASSPORT",mint)
+    line(o.definition.."   /   #"..o.serial.."   ·   "..(o.trait or "v1"),white,42).TextSize=20
+    line("Supply issued  "..(o.supply or "—").."     ·     "..(if data.demo then "Simulated custody" else "Authority record"),muted,42)
+    local last=r.history and r.history[#r.history]
+    line(if last then "Last recorded sale  "..last.price.." COIN · identities hidden" else "No prior sale shown · identities hidden")
+    line("Total  "..r.price.."     ·     Fee  "..r.fee.."     ·     Seller receives  "..(tonumber(r.price)-r.fee),white,48)
+    line(if r.action=="place" then "Listing lasts 1 hour" else "Quote valid for up to 30 seconds")
+    local used=false
+    local back=button(sc,"Back",function() if not busy then render() end end)
+    button(sc,"Confirm "..r.action,function()
+        if busy or used or offline then return end
+        used=true
+        local result=invoke("confirm",r.ticket)
+        if result then refresh(false,result.code or result.status) end
+    end,mint)
+    focus(back)
+end
+local function selectItem(o)
+    if offline or busy then return end
+    if tab=="Browse" then confirm(o,invoke("select",o.order));return end
+    clear();line("LIST  /  "..o.definition.."   #"..o.serial,mint)
+    local price=entry("Price in COIN","")
+    local review=button(sc,"Review listing",function()confirm(o,invoke("list",o.item,price.Text))end,mint)
+    button(sc,"Back",function()render()end)
+    focus(review)
+end
+local tabButtons={}
+render=function()
+    clear()
+    for name,b in tabButtons do
+        b.BackgroundColor3=color(if tab==name then mint else base)
+        b.TextColor3=color(if tab==name then ink else muted)
+    end
+    wallet.Text=(data.balance or "—").."   COIN"
+    if tab=="Browse" then
+        local search=entry("Search collectibles",filter)
+        local row=box(sc,"Frame",nil,42)
+        local b=button(row,"Search",function()filter=search.Text;refresh(false)end)
+        b.Size=UDim2.new(.48,0,1,0)
+        local c=button(row,if cheap then "Under 500  ✓" else "Under 500",function()cheap=not cheap;render()end)
+        c.Position=UDim2.fromScale(.51,0);c.Size=UDim2.new(.49,0,1,0)
+        if shell.AbsoluteSize.Y<450 then
+            search.Parent=row
+            search.Size=UDim2.fromScale(.43,1)
+            search.PlaceholderText="Search"
+            b.Position=UDim2.fromScale(.45,0);b.Size=UDim2.fromScale(.23,1)
+            c.Position=UDim2.fromScale(.7,0);c.Size=UDim2.fromScale(.3,1)
+            c.Text=if cheap then "< 500  ✓" else "< 500"
+            header.TextLabel.Text=if data.demo then "ROCHAIN  /  SIM" else "ROCHAIN"
+        else
+            line("EXACT SERIALS    /    "..(if data.demo then "STUDIO SIMULATION" else "EXCHANGE"),mint)
+        end
+    elseif tab=="Bag" then line("INVENTORY    /    Choose an item to list",mint)
+    else line("ACTIVITY    /    Settled events",mint) end
+    local count=0
+    if tab=="Activity" then
+        for _,row in data.activity do line(row.direction.."   ·   "..row.item.."   /   "..row.price.." COIN",white,46);count+=1 end
+    else
+        for i,o in (if tab=="Browse" then data.offers else data.inventory) do
+            if tab=="Browse" and (o.side~="exact" or (cheap and tonumber(o.price)>=500)) then continue end
+            count+=1
+            local b=button(sc,"",function()selectItem(o)end,base)
+            b.Size=UDim2.new(1,-5,0,72)
+            local badge=box(b,"Frame",({"77D6FA","C6A3FF","FFC677"})[(i-1)%3+1],22)
+            badge.Size=UDim2.fromOffset(22,22);badge.Position=UDim2.new(0,16,.5,-11);badge.Rotation=45
+            local caption=label(b,o.definition.."\n#"..o.serial,15,white,0,.65)
+            caption.Position=UDim2.fromOffset(52,0);caption.Size=UDim2.new(.66,-54,1,0)
+            label(b,if tab=="Bag" then "List  +" elseif o.mine=="true" then "Cancel" else o.price.." COIN",14,mint,.66,.34)
+        end
+    end
+    if count==0 then line("Nothing here yet.") end
+    if data.more and tab=="Browse" then button(sc,"Next page",function()refresh(true)end) end
+    focus(tabButtons[tab])
+end
+refresh=function(nextPage,message)
+    local r=invoke("load",if nextPage then "next" else "first",filter)
+    if not r or not r.offers then return end
+    data=r;offline=false;render()
+    note.Text=(message or "Updated").."  ·  "..os.date("!%H:%M:%S",tonumber(data.stamp)).." UTC"
+end
+local sections={"Browse","Bag","Activity"}
+input.InputBegan:Connect(function(key,processed)
+    if processed or busy or input:GetFocusedTextBox() then return end
+    local step=if key.KeyCode==Enum.KeyCode.ButtonR1 then 1 elseif key.KeyCode==Enum.KeyCode.ButtonL1 then -1 else 0
+    if step~=0 then
+        tab=sections[((table.find(sections,tab)-1+step)%#sections)+1]
+        render()
+    end
+end)
+for i,name in sections do
+    local b=button(tabs,name,function()if not busy then tab=name;render()end end)
+    b.Position=UDim2.fromScale((i-1)/3,0);b.Size=UDim2.new(1/3,-4,1,0)
+    b.Name=name
+    tabButtons[name]=b
+end
+tabButtons.Browse.NextSelectionRight=tabButtons.Bag
+tabButtons.Bag.NextSelectionRight=tabButtons.Activity
+tabButtons.Activity.NextSelectionLeft=tabButtons.Bag
+tabButtons.Bag.NextSelectionLeft=tabButtons.Browse
+local reload=button(footer,"Refresh",function()refresh(false)end)
+reload.Position=UDim2.fromScale(.71,0);reload.Size=UDim2.fromScale(.29,.9)
+refresh(false)
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

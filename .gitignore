@@ -1,0 +1,25 @@
+.local/
+.env
+keys.json
+*.exe
+*.test
+*.log
+coverage.out
+
+# Local game wiring, deployment plans and build archives
+/docs/cloudflare-admin.md
+/RoChain.md
+/ROCHAIN_PROGRESS.md
+/outputs/*
+!/outputs/RoChainExchange.rbxlx
+/docs/*.sha256
+/docs/*.txt
+*.pem
+*.key
+.env.*
+!.env.example
+/tests/
+*_test.go
+/integrations/
+/docs/*.local.md
+/*.private.ps1

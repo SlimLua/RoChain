@@ -1,0 +1,33 @@
+{
+  "name": "RoChainExchange",
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "RoChain": {
+        "$path": "../sdk/RoChain"
+      },
+      "Exchange": {
+        "$path": "Exchange.server.luau"
+      },
+      "Gateway": {
+        "$path": "Gateway.luau"
+      },
+      "Preview": {
+        "$path": "Preview.luau"
+      }
+    },
+    "StarterGui": {
+      "$className": "StarterGui",
+      "Exchange": {
+        "$className": "ScreenGui",
+        "$properties": {
+          "ResetOnSpawn": false
+        },
+        "Terminal": {
+          "$path": "Terminal.client.luau"
+        }
+      }
+    }
+  }
+}

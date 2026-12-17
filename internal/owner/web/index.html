@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>RoChain · Explorer</title>
+    <link rel="stylesheet" href="/rochain/admin/style.css" />
+    <script defer src="/rochain/admin/app.js"></script>
+  </head>
+  <body>
+    <section id="gate">
+      <canvas id="loginart"></canvas>
+      <form id="login">
+        <div class="brand"></div>
+        <h1>Owner sign-in</h1>
+        <p>Enter the private code from your RoChain launcher.</p>
+        <label
+          >Owner code<input
+            id="code"
+            placeholder="Paste your launch code"
+            autocomplete="off"
+            type="password"
+            required /></label
+        ><button class="primary">Open explorer</button>
+        <p id="error" role="alert"></p>
+        <small>Local access only · 30 minute session</small>
+      </form>
+    </section>
+    <div id="shell" hidden>
+      <header>
+        <div class="brand"></div>
+        <aside><nav></nav></aside>
+        <div class="grow"></div>
+        <select id="economy" aria-label="Select economy"></select
+        ><button id="logout" title="Sign out" aria-label="Sign out"></button
+        ><button id="menu" aria-label="Menu"></button>
+      </header>
+      <main>
+        <div id="hero">
+          <canvas id="art"></canvas>
+          <section>
+            <div class="label">
+              <i></i> PRIVATE NETWORK <span>/</span> OWNER ACCESS
+            </div>
+            <h1>RoChain <em>Explorer</em></h1>
+            <form id="finder">
+              <input
+                id="find"
+                type="search"
+                placeholder="Search by hash, item ID, serial or user ID"
+                aria-label="Search all chains"
+                required
+              /><button
+                class="primary"
+                aria-label="Search all chains"
+                id="go"
+              ></button>
+            </form>
+            <div class="hint">
+              Search all connected chains <span>·</span> Press <kbd>/</kbd> to
+              focus
+            </div>
+          </section>
+        </div>
+        <div id="content">
+          <div class="row toolbar">
+            <span id="health"></span
+            ><button id="reload" title="Refresh"></button>
+            <div class="grow"></div>
+            <span id="checked"></span><button id="verify"></button
+            ><button id="define">New definition</button
+            ><button id="mint" class="primary"></button>
+          </div>
+          <div id="crumb" hidden></div>
+          <div class="row heading">
+            <div>
+              <h1 id="title"></h1>
+              <div id="subtitle"></div>
+            </div>
+          </div>
+          <div id="stats"></div>
+          <div id="charts"></div>
+          <div id="columns">
+            <section id="panel">
+              <div class="row controls">
+                <h2 id="tabletitle"></h2>
+                <div class="grow"></div>
+                <label class="search"
+                  ><span id="magnify"></span
+                  ><input
+                    type="search"
+                    id="search"
+                    placeholder="Search"
+                    aria-label="Search" /></label
+                ><select id="filter" aria-label="Filter by status"></select
+                ><button id="all"></button>
+              </div>
+              <div id="rows"></div>
+              <div class="row foot">
+                <span id="count"></span>
+                <div class="grow"></div>
+                <button id="prev" aria-label="Previous page">‹</button
+                ><button id="next" aria-label="Next page">›</button>
+              </div>
+            </section>
+            <section id="pulse"></section>
+          </div>
+          <footer>
+            Local development database · Closing the launcher discards these
+            records.
+          </footer>
+        </div>
+      </main>
+    </div>
+    <dialog id="detail"></dialog>
+    <dialog id="edit"></dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>
