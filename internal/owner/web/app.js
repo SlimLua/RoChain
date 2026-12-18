@@ -1,4 +1,5 @@
 "use strict";
+const staging = document.documentElement.hasAttribute("data-staging");
 const $ = (s) => document.querySelector(s),
   base = "/rochain/admin/";
 const paths = {
@@ -116,7 +117,7 @@ function toast(text) {
 }
 const sessionKey = "rochain.owner.session";
 function rememberSession() {
-  if (!token) return;
+  if (!token || staging) return;
   try {
     sessionStorage.setItem(
       sessionKey,
@@ -159,10 +160,11 @@ async function api(path, body = {}) {
   const r = await fetch(base + path, {
     method: "POST",
     cache: "no-store",
-    credentials: "omit",
+    credentials: staging ? "same-origin" : "omit",
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
-      Authorization: "Bearer " + token,
+      ...(staging ? {} : { Authorization: "Bearer " + token }),
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(12000),
@@ -197,7 +199,7 @@ async function signIn(code, saved) {
       deadline = Date.now() + 1800000;
     }
     const choices = await api("economies");
-    if (!choices.length) throw Error("No development economies available.");
+    if (!choices.length) throw Error("No economies available.");
     $("#economy").replaceChildren(...choices.map((x) => new Option(x, x)));
     eco = choices.includes(saved?.eco) ? saved.eco : choices[0];
     $("#economy").value = eco;
@@ -212,6 +214,11 @@ async function signIn(code, saved) {
   }
 }
 $("#logout").onclick = async () => {
+  if (staging) {
+    lock();
+    location.replace("/cdn-cgi/access/logout");
+    return;
+  }
   try {
     await api("logout");
   } finally {
@@ -614,7 +621,7 @@ function table() {
         esc(
           x.used + (x.allowance == null ? " · Unlimited" : " / " + x.allowance),
         ),
-        x.enabled ? "Edit limit " + icon("right") : "Disabled",
+        staging ? "Read only" : x.enabled ? "Edit limit " + icon("right") : "Disabled",
       ];
       break;
     case "overview":
@@ -711,7 +718,7 @@ function table() {
           ? "No serialized items yet"
           : "No records yet") +
       "</b><p>" +
-      (page === "overview"
+      (page === "overview" && !staging
         ? "Issue your first item to start tracking ownership."
         : "Records appear here as the ledger changes.") +
       "</p></div>";
@@ -938,6 +945,7 @@ edit.oncancel = (e) => {
   if (busy) e.preventDefault();
 };
 function change(action, x) {
+  if (staging) return toast("Read-only dashboard");
   const ticket = crypto.randomUUID(),
     economy = eco;
   const options = data.catalog.filter((d) => d.enabled);
@@ -1490,8 +1498,14 @@ function acceptLink() {
   window.history.replaceState(null, "", location.pathname);
   if (/^\d{13}\.[0-9a-f]{64}$/i.test(ticket)) signIn(ticket);
 }
-window.addEventListener("hashchange", acceptLink);
-if (location.hash) acceptLink();
+if (!staging) window.addEventListener("hashchange", acceptLink);
+if (staging) {
+  $("#login h1").textContent = "RoChain staging";
+  $("#login small").textContent = "Cloudflare Access · Refresh to reconnect";
+  $("#login").querySelectorAll("p:not(#error)").forEach(p => p.remove());
+  $("footer").textContent = "Staging database · Read only";
+  signIn(null, {token:"access", deadline: Date.now() + 1800000});
+} else if (location.hash) acceptLink();
 else {
   try {
     const saved = JSON.parse(sessionStorage.getItem(sessionKey));

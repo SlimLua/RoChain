@@ -14,9 +14,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// This binary only runs against disposable development storage.
-const Environment = "development"
-
 type Capability string
 
 const (

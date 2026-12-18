@@ -1,3 +1,4 @@
 * text=auto
 *.sql text eol=lf
 *.go text eol=lf
+deploy/unraid/*.sh text eol=lf

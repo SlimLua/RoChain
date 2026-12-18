@@ -26,6 +26,9 @@ const Path = "/rochain/admin"
 var web embed.FS
 
 type console struct {
+	stagingHost    string
+	staging        bool
+	access         func(*http.Request) bool
 	db             *pgxpool.Pool
 	key            [32]byte
 	mu             sync.Mutex
@@ -36,6 +39,15 @@ type console struct {
 }
 
 func Handler(db *pgxpool.Pool, digest [32]byte) http.Handler { return &console{db: db, key: digest} }
+
+// Staging uses a SELECT-only role. Access is validated on every request,
+// including scripts, styles and the initial HTML.
+func Staging(db *pgxpool.Pool, access func(*http.Request) bool, host string) http.Handler {
+	if access == nil || host == "" || strings.ContainsAny(host, "/:@?# ") {
+		panic("Access verifier required")
+	}
+	return &console{db: db, staging: true, access: access, stagingHost: host}
+}
 func (c *console) authenticate(w http.ResponseWriter, r *http.Request, route string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -98,13 +110,28 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
-	if r.Host != Host || r.URL.RawPath != "" || r.URL.RawQuery != "" {
+	host, origin, env := Host, "http://"+Host, "development"
+	if c.staging {
+		host, origin, env = c.stagingHost, "https://"+c.stagingHost, "staging"
+		if r.Host != host || !c.access(r) {
+			w.WriteHeader(403)
+			return
+		}
+	}
+	if r.Host != host || r.URL.RawPath != "" || r.URL.RawQuery != "" {
 		http.NotFound(w, r)
 		return
 	}
 	if r.Method == "GET" {
 		var name string
 		switch r.URL.Path {
+		case "/":
+			if !c.staging {
+				http.NotFound(w, r)
+				return
+			}
+			http.Redirect(w, r, Path+"/", http.StatusFound)
+			return
 		case Path, Path + "/":
 			name = "index.html"
 			h.Set("Content-Type", "text/html; charset=utf-8")
@@ -119,10 +146,13 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		data, _ := web.ReadFile("web/" + name)
+		if c.staging && name == "index.html" {
+			data = []byte(strings.Replace(string(data), "<html lang=\"en\">", "<html lang=\"en\" data-staging>", 1))
+		}
 		w.Write(data)
 		return
 	}
-	if r.Method != "POST" || r.Header.Get("Origin") != "http://"+Host || r.Header.Get("Content-Type") != "application/json" {
+	if r.Method != "POST" || r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" {
 		w.WriteHeader(403)
 		return
 	}
@@ -134,7 +164,14 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route = route[len(Path)+1:]
-	if !c.authenticate(w, r, route) {
+	if c.staging {
+		switch route {
+		case "economies", "snapshot", "browse", "check":
+		default:
+			w.WriteHeader(403)
+			return
+		}
+	} else if !c.authenticate(w, r, route) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -148,11 +185,11 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if route == "economies" {
 		var list []byte
-		err = c.db.QueryRow(ctx, "SELECT coalesce(json_agg(economy_id ORDER BY economy_id),'[]') FROM economies WHERE environment='development'").Scan(&list)
+		err = c.db.QueryRow(ctx, "SELECT coalesce(json_agg(economy_id ORDER BY economy_id),'[]') FROM economies WHERE environment=$1 AND ($1='development' OR economy_id='rochain_stage')", env).Scan(&list)
 		out = json.RawMessage(list)
 	} else {
 		var allowed bool
-		if q.Economy == "" || c.db.QueryRow(ctx, "SELECT environment='development' FROM economies WHERE economy_id=$1", q.Economy).Scan(&allowed) != nil || !allowed {
+		if q.Economy == "" || (c.staging && q.Economy != "rochain_stage") || c.db.QueryRow(ctx, "SELECT environment=$2 FROM economies WHERE economy_id=$1", q.Economy, env).Scan(&allowed) != nil || !allowed {
 			w.WriteHeader(403)
 			return
 		}
@@ -162,7 +199,7 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "snapshot":
 			out, err = c.read(ctx, q)
 		case "check":
-			err = integrity.Check(ctx, c.db, q.Economy)
+			err = integrity.CheckEnvironment(ctx, c.db, q.Economy, env)
 			if err == nil {
 				err = c.verifyStreams(ctx, q.Economy)
 			}

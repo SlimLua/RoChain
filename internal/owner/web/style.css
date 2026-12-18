@@ -913,3 +913,4 @@ dialog {
     min-width: 425px;
   }
 }
+html[data-staging] :is(#define, #mint, #annotate, #quarantine, #reverse, #addRecord) { display: none !important; }
