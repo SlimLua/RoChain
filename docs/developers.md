@@ -76,7 +76,7 @@ Keep integer wire values as decimal strings. Persist the operation ID with the e
 
 1. Back up the database and rehearse restore. Use [import dry run](../internal/importplan) and [migration notes](exchange.md) before importing existing items. Resolve conflicts before issuing anything.
 2. Apply forward migrations in order. Install the new SDK alongside the old one. Switch the mapping in a test project and check inventory, receipts and disabled flags.
-3. To roll back, pause new offers, drain outstanding actions and recover pending receipts. Run `.\sdk\install.ps1 -Project .\Sample -Version 0.13.0` and switch to its versioned mapping. Keep the applied schema in place. The M23 archive uses 0010. The explorer requires 0013. Leave a compatible worker available for open obligations. Never erase ledger entries to undo a release.
+3. To roll back, pause new offers, drain outstanding actions and recover pending receipts. Run `.\sdk\install.ps1 -Project .\Sample -Version 0.13.0` and switch to its versioned mapping. Keep the applied schema in place. The M23 archive uses 0010. The explorer requires 0014. Leave a compatible worker available for open obligations. Never erase ledger entries to undo a release.
 
 Two clean automated integrations took 7.63 and 7.62 seconds with tools already installed. Each built three versions in sequence and read inventory over local HTTP. Initial provisioning and human setup time are excluded. The pooled-only configuration needed a rules read independent of the exact listing quote. That read is now included.
 

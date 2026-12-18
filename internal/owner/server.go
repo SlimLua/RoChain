@@ -157,6 +157,8 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch route {
+		case "browse":
+			out, err = c.browse(ctx, q)
 		case "snapshot":
 			out, err = c.read(ctx, q)
 		case "check":

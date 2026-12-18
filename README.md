@@ -34,6 +34,10 @@ PASS sky_shard #1 sold at 90. Buyer 110 available, 0 held. Seller 90.
 
 First run downloads pinned Go and PostgreSQL archives, verifies their hashes and resolves Go dependencies. Every launcher run uses a fresh local database and discards it on exit.
 
+## Watch live trades
+
+Run **Live RoChain.cmd** or `.\rochain.ps1 live` with the sandbox stopped. Enter **91000** in Explorer to open a simulated player’s wallet. Select any serial to follow its ownership history. The [live guide](docs/owner-dashboard.md) explains the 30-minute simulation and its limits.
+
 ## Explore a rare drop
 
 Double-click **Open RoChain.cmd** on Windows. It starts the local sandbox or reopens the running one in your default browser. Keep the terminal open. Issue two Sky Shards to account 91001. Look up the account, inspect each serial and reverse one eligible grant. Compare **In existence** with **Total minted** in Catalog. [Explorer walkthrough](docs/owner-dashboard.md)

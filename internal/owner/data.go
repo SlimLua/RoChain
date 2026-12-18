@@ -23,10 +23,8 @@ type request struct {
 var invalid = errors.New("invalid or outdated operation")
 var ticket = regexp.MustCompile("^[A-Za-z0-9_-]{20,64}$")
 
-func (c *console) read(ctx context.Context, q request) (json.RawMessage, error) {
-	var data json.RawMessage
-	err := c.db.QueryRow(ctx, `WITH events AS (
- SELECT o.created_at AS at,e.sequence::text AS seq,e.event_hash AS hash,e.previous_hash AS previous,e.transaction_id::text AS tx,e.payload_hash AS payload,
+const eventRows = `
+ SELECT i.serial::text AS serial, v.display_name AS name, o.created_at AS at,e.sequence::text AS seq,e.event_hash AS hash,e.previous_hash AS previous,e.transaction_id::text AS tx,e.payload_hash AS payload,
  oc.action AS edit,oc.after_value AS content,oc.target AS subject,oc.before_value AS prior,e.stream_id AS stream,
  convert_from(e.payload,'UTF8')::jsonb->>'action' AS action,r.actor_id::text AS actor,r.operation_id AS op,
  r.result->>'instanceId' AS id,r.result->>'status' AS status,r.result->>'code' AS code,
@@ -34,23 +32,38 @@ func (c *console) read(ctx context.Context, q request) (json.RawMessage, error) 
  FROM ledger_events e JOIN ledger_outbox o USING(economy_id,event_id)
  JOIN operation_receipts r USING(economy_id,transaction_id)
  LEFT JOIN owner_changes oc ON oc.economy_id=e.economy_id AND oc.operation=r.operation_id
+ LEFT JOIN asset_instances i ON i.economy_id=e.economy_id AND i.instance_id=r.result->>'instanceId'
+ LEFT JOIN asset_versions v ON v.economy_id=i.economy_id AND v.definition_id=i.definition_id AND v.definition_version=i.definition_version
  WHERE e.economy_id=$1
-), units AS (
+`
+const itemRows = `
  SELECT i.instance_id AS id,i.definition_id AS def,i.definition_version::text AS edition,i.serial::text AS serial,v.display_name AS name,
  i.holder_id::text AS holder,i.minted_to::text AS original,i.minted_at AS created,i.version::text AS version,i.custody,i.issuer_id AS issuer,i.mint_operation AS mint,
  i.source_event AS source,i.reward_slot::text AS slot,i.escrow,coalesce(i.lease_until>now(),false) AS leased,
  coalesce(n.after_value,'') AS note,coalesce(n.seq::text,'0') AS revision
  FROM asset_instances i JOIN asset_versions v USING(economy_id,definition_id,definition_version)
  LEFT JOIN LATERAL (SELECT seq,after_value FROM owner_changes WHERE economy_id=$1 AND target=i.instance_id AND action='annotate' ORDER BY seq DESC LIMIT 1)n ON true
- WHERE i.economy_id=$1
-)
+ WHERE i.economy_id=$1`
+
+var recentEvents = `WITH recent AS MATERIALIZED (
+SELECT * FROM ledger_outbox WHERE economy_id=$1 ORDER BY created_at DESC,event_id DESC LIMIT 12
+), events AS (` + strings.Replace(eventRows, "JOIN ledger_outbox o", "JOIN recent o", 1) + ")"
+
+func (c *console) read(ctx context.Context, q request) (json.RawMessage, error) {
+	var data json.RawMessage
+	prefix := recentEvents
+	if q.ID != "" {
+		prefix = "WITH events AS (" + eventRows + ` AND (r.result->>'instanceId'=$2 OR oc.target=$2))`
+	}
+	err := c.db.QueryRow(ctx, prefix+`, units AS (`+itemRows+` AND i.instance_id=$2)
 SELECT json_build_object('time',now(),
+ 'totals',(SELECT json_build_object('items',count(*),'held',count(*) FILTER(WHERE custody='held'),'existing',count(*) FILTER(WHERE custody<>'burned'),'quarantined',count(*) FILTER(WHERE custody='quarantined'),'holders',count(distinct holder_id) FILTER(WHERE custody='held'),'transactions',(SELECT count(*) FROM operation_receipts WHERE economy_id=$1 AND transaction_id IS NOT NULL)) FROM asset_instances WHERE economy_id=$1),
  'items',(SELECT coalesce(json_agg(u ORDER BY created DESC,id),'[]') FROM units u),
  'catalog',(SELECT coalesce(json_agg(d),'[]') FROM (
- SELECT c.definition_id AS def,v.display_name AS name,c.current_version::text AS version,c.lifetime_cap::text AS cap,c.issued::text AS issued,(SELECT count(*)::text FROM units u WHERE u.def=c.definition_id AND u.custody<>'burned') AS existing,v.tradable,
+ SELECT c.definition_id AS def,v.display_name AS name,c.current_version::text AS version,c.lifetime_cap::text AS cap,c.issued::text AS issued,coalesce(t.num,'0') AS existing,v.tradable,
  b.issuer_id AS issuer,b.used::text AS used,b.allowance::text AS allowance,k.revoked_at IS NULL AND 'asset.mint'=ANY(k.capabilities) AS enabled,
  coalesce((SELECT max(seq)::text FROM owner_changes WHERE economy_id=$1 AND action='budget' AND target=c.definition_id||'/'||b.issuer_id),'0') AS revision
- FROM asset_catalog c JOIN asset_versions v ON v.economy_id=c.economy_id AND v.definition_id=c.definition_id AND v.definition_version=c.current_version
+ FROM asset_catalog c LEFT JOIN (SELECT definition_id,count(*)::text num FROM asset_instances WHERE economy_id=$1 AND custody<>'burned' GROUP BY definition_id)t ON t.definition_id=c.definition_id JOIN asset_versions v ON v.economy_id=c.economy_id AND v.definition_id=c.definition_id AND v.definition_version=c.current_version
  JOIN asset_budgets b ON b.economy_id=c.economy_id AND b.definition_id=c.definition_id
  JOIN access_keys k ON k.economy_id=c.economy_id AND k.key_id=b.issuer_id WHERE c.economy_id=$1 ORDER BY c.definition_id,b.issuer_id)d),
  'events',(SELECT coalesce(json_agg(a),'[]') FROM (SELECT * FROM events ORDER BY at DESC,hash)a),
@@ -60,8 +73,8 @@ SELECT json_build_object('time',now(),
  'family',(SELECT coalesce(json_agg(json_build_object('parent',parent,'child',child)),'[]') FROM craft_lineage WHERE economy_id=$1 AND (parent=$2 OR child=$2)),
  'streams',(SELECT coalesce(json_agg(json_build_object('name',stream_id,'head',head_hash,'height',sequence::text,'published',coalesce((SELECT max(last_seq) FROM local_checkpoints l WHERE l.economy_id=$1 AND l.stream_id=s.stream_id),0)::text) ORDER BY sequence DESC),'[]') FROM ledger_streams s WHERE economy_id=$1),
  'hours',(SELECT json_agg(json_build_object('at',bucket,'total',counted)) FROM (
- SELECT bucket,count(e.at) AS counted FROM generate_series(date_trunc('hour',now())-interval '23 hours',date_trunc('hour',now()),interval '1 hour')bucket
- LEFT JOIN events e ON e.at>=bucket AND e.at<bucket+interval '1 hour' AND e.status='committed' GROUP BY bucket ORDER BY bucket)bins)
+ SELECT bucket,coalesce(max(e.n),0) AS counted FROM generate_series(date_trunc('hour',now())-interval '23 hours',date_trunc('hour',now()),interval '1 hour')bucket
+ LEFT JOIN (SELECT date_trunc('hour',o.created_at) AS at,count(*) n FROM ledger_outbox o JOIN ledger_events l USING(economy_id,event_id) JOIN operation_receipts r USING(economy_id,transaction_id) WHERE o.economy_id=$1 AND o.created_at>=date_trunc('hour',now())-interval '23 hours' AND r.result->>'status'='committed' GROUP BY 1)e ON e.at=bucket GROUP BY bucket ORDER BY bucket)bins)
 )`, q.Economy, q.ID).Scan(&data)
 	return data, err
 }

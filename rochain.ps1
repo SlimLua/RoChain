@@ -1,5 +1,5 @@
 #requires -Version 7.2
-param([ValidateSet('explorer','open','dev','demo')][string]$Action = 'demo')
+param([ValidateSet('explorer','open','dev','demo','live')][string]$Action = 'demo')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
@@ -115,6 +115,32 @@ try {
     Invoke-DatabaseCommand sandbox-keys | Out-Null
     if ($Action -eq 'demo') {
         & "$PSScriptRoot/scripts/demo.ps1"
+        return
+    }
+    if ($Action -eq 'live') {
+        $feed = Join-Path $work 'live.exe'
+        go.exe build -buildvcs=false -mod=readonly -o $feed ./backend/cmd/live
+        if ($LASTEXITCODE) { throw 'Live simulator build failed' }
+        $server = Start-Process -FilePath $api -ArgumentList serve -WindowStyle Hidden -PassThru
+        try {
+            if ($server.WaitForExit(300)) { throw 'API failed to start' }
+            $env:ROCHAIN_SIMULATE = 'fresh-sandbox'
+            $producer = Start-Process -FilePath $feed -NoNewWindow -PassThru
+            try {
+                if ($producer.WaitForExit(400)) { throw 'Simulation failed to start' }
+                $ownerProcess = Start-OwnerConsole
+                while (!$server.WaitForExit(500)) {
+                    if ($producer.HasExited -and $producer.ExitCode) { throw 'Simulation interrupted' }
+                }
+            } finally {
+                if (!$producer.HasExited) { $producer.Kill(); $producer.WaitForExit() }
+                $producer.Dispose()
+            }
+        } finally {
+            Remove-Item Env:ROCHAIN_SIMULATE -ErrorAction SilentlyContinue
+            if (!$server.HasExited) { $server.Kill(); $server.WaitForExit() }
+            $server.Dispose()
+        }
         return
     }
     $ownerProcess = Start-OwnerConsole

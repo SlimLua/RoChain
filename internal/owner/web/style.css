@@ -845,3 +845,71 @@ dialog {
     padding: 23px;
   }
 }
+#detail.wallet {
+  width: min(790px, 100vw);
+}
+#balance {
+  margin: 16px 0;
+  color: var(--muted);
+}
+#walletSearch {
+  width: 100%;
+  margin-bottom: 18px;
+}
+#bag {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(285px, 100%), 1fr));
+  gap: 10px;
+}
+#bag button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  white-space: normal;
+  text-align: left;
+  gap: 12px;
+  padding: 14px;
+}
+#bag code {
+  grid-column: span 2;
+  font-size: 12px;
+}
+#pause {
+  font-size: 12px;
+  padding: 5px 9px;
+}
+.split table {
+  table-layout: fixed;
+}
+.split th:first-child {
+  width: 38%;
+}
+.split th:nth-child(2) {
+  width: 17%;
+}
+.split th:nth-child(3) {
+  width: 33%;
+}
+.split th:last-child {
+  width: 12%;
+}
+.split td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 11px 7px;
+}
+.split th {
+  padding: 9px 7px;
+}
+.split td .link {
+  font-size: 12px;
+  padding: 0;
+}
+.split td:first-child,
+.split th:first-child {
+  padding-left: 14px;
+}
+@media (max-width: 580px) {
+  .split table {
+    min-width: 425px;
+  }
+}

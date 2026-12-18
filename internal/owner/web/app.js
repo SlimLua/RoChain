@@ -114,8 +114,24 @@ function toast(text) {
   $("#toast").hidden = false;
   toastTimer = setTimeout(() => ($("#toast").hidden = true), 5000);
 }
+const sessionKey = "rochain.owner.session";
+function rememberSession() {
+  if (!token) return;
+  try {
+    sessionStorage.setItem(
+      sessionKey,
+      JSON.stringify({ token, deadline, eco, page }),
+    );
+  } catch {}
+}
 function lock() {
+  try {
+    sessionStorage.removeItem(sessionKey);
+  } catch {}
   token = "";
+  listing = [];
+  wallet = "";
+  listRun++;
   cycle++;
   data = null;
   active = "";
@@ -128,6 +144,7 @@ function lock() {
   for (const id of ["rows", "stats", "charts", "economy", "checked", "search"])
     $("#" + id).replaceChildren();
   $("#search").value = "";
+  $("#streams").replaceChildren();
   $("#health").textContent = "";
   $("aside").classList.remove("open");
   $("#shell").hidden = true;
@@ -169,17 +186,23 @@ async function api(path, body = {}) {
     );
   return r.status === 204 ? null : r.json();
 }
-async function signIn(code) {
+async function signIn(code, saved) {
   $("#error").textContent = "Opening your economy…";
   try {
-    token = (await api("login", { code })).token;
-    deadline = Date.now() + 1800000;
+    if (saved) {
+      token = saved.token;
+      deadline = saved.deadline;
+    } else {
+      token = (await api("login", { code })).token;
+      deadline = Date.now() + 1800000;
+    }
     const choices = await api("economies");
     if (!choices.length) throw Error("No development economies available.");
     $("#economy").replaceChildren(...choices.map((x) => new Option(x, x)));
-    eco = choices[0];
+    eco = choices.includes(saved?.eco) ? saved.eco : choices[0];
+    $("#economy").value = eco;
     await refresh(true);
-    navigate("overview");
+    navigate(Object.hasOwn(pages, saved?.page) ? saved.page : "overview");
     $("#gate").hidden = true;
     $("#shell").hidden = false;
     $("#error").textContent = "";
@@ -229,8 +252,48 @@ $("#verify").onclick = async () => {
     $("#verify").disabled = false;
   }
 };
+let listAnchor = "",
+  listing = [],
+  listRun = 0,
+  listTimer,
+  wallet = "",
+  feedBusy = false,
+  paused = false;
+function paged() {
+  return page === "items" || page === "activity";
+}
+async function loadList() {
+  const run = ++listRun;
+  if (!paged() && page !== "holders") {
+    table();
+    return;
+  }
+  const current = page,
+    selected = eco;
+  try {
+    const result = await api("browse", {
+      economy: eco,
+      action: page,
+      value: $("#search").value.trim(),
+      definition: $("#filter").value,
+      ticket: offset ? listAnchor : "",
+      revision: String(offset * 12),
+    });
+    if (run !== listRun || selected !== eco || page !== current) return;
+    if (!offset) listAnchor = result[0]?.at || result[0]?.created || "";
+    listing = result;
+    table();
+  } catch {
+    if (run === listRun) toast("Unable to load records. Try refreshing.");
+  }
+}
 function navigate(k, query = "") {
+  listRun++;
+  listing = [];
+  wallet = "";
+  paused = false;
   page = k;
+  rememberSession();
   offset = 0;
   $("#search").value = query;
   $("#filter").value = "";
@@ -243,7 +306,8 @@ function navigate(k, query = "") {
   $("#crumb").innerHTML = "Dashboard <span>/</span>" + pages[k][0];
   $("#tabletitle").textContent =
     k === "overview" ? "Latest transactions" : pages[k][0];
-  $("#all").hidden = k !== "overview";
+  $("#pause").hidden = $("#all").hidden = k !== "overview";
+  $("#pause").textContent = "Pause";
   $(".search").hidden = k === "overview";
   $("#filter").hidden = k !== "items";
   $("#search").placeholder =
@@ -256,6 +320,7 @@ function navigate(k, query = "") {
     ),
   );
   render();
+  if (paged() || page === "holders") loadList();
 }
 nav.onclick = (e) => {
   const b = e.target.closest("[data-nav]");
@@ -264,15 +329,17 @@ nav.onclick = (e) => {
 $("#all").onclick = () => navigate("activity");
 $("#search").oninput = $("#filter").onchange = () => {
   offset = 0;
-  table();
+  clearTimeout(listTimer);
+  listRun++;
+  listTimer = setTimeout(() => (paged() ? loadList() : table()), 180);
 };
 $("#prev").onclick = () => {
   offset--;
-  table();
+  paged() ? loadList() : table();
 };
 $("#next").onclick = () => {
   offset++;
-  table();
+  paged() ? loadList() : table();
 };
 $("#reload").onclick = () => refresh();
 async function refresh(strict = false) {
@@ -280,6 +347,22 @@ async function refresh(strict = false) {
   try {
     const snapshot = await api("snapshot", { economy: eco, id: active });
     if (seq !== cycle) return;
+    if (
+      data &&
+      !strict &&
+      page === "overview" &&
+      (active ||
+        paused ||
+        Date.parse(data.events[0]?.at) > Date.parse(snapshot.events[0]?.at))
+    )
+      snapshot.events = data.events;
+    if (
+      !strict &&
+      page === "overview" &&
+      data &&
+      (paused || detail.open || $("#rows").matches(":hover"))
+    )
+      snapshot.events = data.events;
     data = snapshot;
     $("#health").className = "";
     $("#health").textContent =
@@ -288,6 +371,8 @@ async function refresh(strict = false) {
     $("#mint").disabled = !data.catalog.some((x) => x.enabled);
     if (!strict) {
       render();
+      if (!detail.open && (page === "holders" || (paged() && !offset)))
+        loadList();
       if (active && detail.open && !edit.open) {
         const selected = data.items.find((i) => i.id === active);
         if (selected && detail.dataset.snapshot !== JSON.stringify(selected)) {
@@ -317,16 +402,27 @@ function checkExpiry() {
 }
 document.addEventListener("visibilitychange", checkExpiry);
 setInterval(checkExpiry, 1000);
-setInterval(() => {
+let polling = false;
+setInterval(async () => {
   if (
+    !polling &&
     token &&
     eco &&
     !document.hidden &&
     !busy &&
     !$("#edit").open &&
-    !$("#gate").hidden
-  )
-    refresh();
+    $("#gate").hidden &&
+    !paused &&
+    !wallet &&
+    !detail.open
+  ) {
+    polling = true;
+    try {
+      await refresh();
+    } finally {
+      polling = false;
+    }
+  }
 }, 5000);
 const eventButton = (e, t) =>
   e
@@ -337,6 +433,8 @@ const eventButton = (e, t) =>
       "</button>"
     : "";
 function eventLabel(x) {
+  if (x.action === "asset.transfer" && x.op.startsWith("sim_swap_"))
+    return "Trade";
   return x.edit === "reverse"
     ? "Reversal"
     : {
@@ -363,11 +461,11 @@ function render() {
   $(".heading").hidden = home;
   $("#columns").classList.toggle("split", home);
   if (home) {
-    const held = data.items.filter((i) => i.custody === "held");
+    const totals = data.totals;
     $("#stats").innerHTML = [
-      ["activity", "Transactions", new Set(data.events.map((x) => x.tx)).size],
-      ["items", "Items minted", data.items.length],
-      ["holders", "Active holders", new Set(held.map((i) => i.holder)).size],
+      ["activity", "Transactions", totals.transactions],
+      ["items", "Items minted", totals.items],
+      ["holders", "Active holders", totals.holders],
       ["catalog", "Item types", new Set(data.catalog.map((x) => x.def)).size],
     ]
       .map(
@@ -433,15 +531,9 @@ function render() {
       "<h2>Network pulse</h2>" +
       [
         ["Events · 24h", bins.reduce((a, b) => a + b.total, 0)],
-        [
-          "Items in existence",
-          data.items.filter((x) => x.custody !== "burned").length,
-        ],
-        ["Held items", held.length],
-        [
-          "Quarantined",
-          data.items.filter((x) => x.custody === "quarantined").length,
-        ],
+        ["Items in existence", totals.existing],
+        ["Held items", totals.held],
+        ["Quarantined", totals.quarantined],
         ["Ledger streams", data.streams.length],
       ]
         .map(
@@ -459,10 +551,7 @@ function render() {
         .map(
           (s) =>
             '<div class="stream">' +
-            eventButton(
-              data.events.find((e) => e.hash === s.head),
-              s.name,
-            ) +
+            eventButton({ hash: s.head }, s.name) +
             "<small>" +
             s.published +
             " / " +
@@ -488,27 +577,19 @@ function table() {
         "Minted",
         "",
       ];
-      source = items.filter(
-        (x) => !$("#filter").value || x.custody === $("#filter").value,
-      );
+      source = listing;
       cells = (x) => [
         badge(x),
         mono("#" + x.serial),
         mono(short(x.id)),
-        mono(x.holder || "—"),
+        walletLink(x.holder),
         pill(x.custody),
         date(x.created),
         icon("right"),
       ];
       break;
     case "holders": {
-      const counts = new Map();
-      for (const x of items)
-        if (x.custody === "held")
-          counts.set(x.holder, (counts.get(x.holder) || 0) + 1);
-      source = Array.from(counts, ([holder, n]) => ({ holder, n })).sort(
-        (a, b) => b.n - a.n,
-      );
+      source = listing;
       headings = ["Roblox user ID", "Held items", ""];
       cells = (x) => [mono(x.holder), x.n, "Inspect items " + icon("right")];
       break;
@@ -538,21 +619,30 @@ function table() {
       break;
     case "overview":
       source = data.events;
-      headings = ["Tx hash", "Action", "Account", "Age"];
+
+      headings = ["Item / hash", "Action", "Account", "Age"];
       cells = (x) => [
-        mono(x.hash.slice(0, 6) + "…" + x.hash.slice(-4)),
+        x.name
+          ? esc(x.name + " #" + x.serial)
+          : mono(x.hash.slice(0, 6) + "…" + x.hash.slice(-4)),
         esc(eventLabel(x)),
-        mono(x.actor),
+        walletLink(x.actor) +
+          (x.action === "asset.transfer"
+            ? " → " + walletLink(x.destination)
+            : ""),
         age(x.at),
       ];
       break;
     case "activity":
-      source = data.events;
+      source = listing;
       headings = ["Hash", "Action", "Account", "Status", "Time"];
       cells = (x) => [
         mono(short(x.hash)),
         esc(eventLabel(x)),
-        mono(x.actor),
+        walletLink(x.actor) +
+          (x.action === "asset.transfer"
+            ? " → " + walletLink(x.destination)
+            : ""),
         pill(x.status),
         date(x.at),
       ];
@@ -571,22 +661,30 @@ function table() {
   }
   const query = $("#search").value.trim().toLowerCase(),
     size = page === "overview" ? 5 : 12;
-  let matches = source.filter(
-    (r) =>
-      !query ||
-      (query.startsWith("holder:")
-        ? r.holder === query.slice(7)
-        : query.startsWith("#")
-          ? r.serial === query.slice(1)
-          : Object.values(r).some((v) =>
-              String(v ?? "")
-                .toLowerCase()
-                .includes(query),
-            )),
-  );
+  let matches = paged()
+    ? source
+    : source.filter(
+        (r) =>
+          !query ||
+          (query.startsWith("holder:")
+            ? r.holder === query.slice(7)
+            : query.startsWith("#")
+              ? r.serial === query.slice(1)
+              : Object.values(r).some((v) =>
+                  String(v ?? "")
+                    .toLowerCase()
+                    .includes(query),
+                )),
+      );
   const n = matches.length;
-  offset = Math.min(Math.max(offset, 0), Math.max(0, Math.ceil(n / size) - 1));
-  records = matches.slice(offset * size, (offset + 1) * size);
+  if (!paged())
+    offset = Math.min(
+      Math.max(offset, 0),
+      Math.max(0, Math.ceil(n / size) - 1),
+    );
+  records = paged()
+    ? matches.slice(0, 12)
+    : matches.slice(offset * size, (offset + 1) * size);
   $("#rows").innerHTML = n
     ? "<table><thead><tr>" +
       headings.map((h) => "<th>" + h + "</th>").join("") +
@@ -622,10 +720,25 @@ function table() {
     : "0 records";
   $("#prev").disabled = !offset;
   $("#next").disabled = (offset + 1) * size >= n;
+  if (paged()) {
+    $("#next").disabled = n <= 12;
+    $("#count").textContent = n
+      ? offset * 12 +
+        1 +
+        "–" +
+        (offset * 12 + records.length) +
+        (n > 12 ? " · more available" : "")
+      : "0 records";
+  }
+  if (page === "overview") {
+    $("#prev").hidden = $("#next").hidden = true;
+    $("#count").textContent = paused ? "Feed paused" : "Latest 5 · live";
+  } else $("#prev").hidden = $("#next").hidden = false;
 }
 const detail = $("#detail"),
   edit = $("#edit");
 detail.onclose = () => {
+  wallet = "";
   active = "";
 };
 function heading(t) {
@@ -635,13 +748,24 @@ function show(html) {
   detail.innerHTML = html;
   if (!detail.open) detail.showModal();
   detail.scrollTop = 0;
+  detail.classList.toggle("wallet", !!wallet);
 }
 async function inspect(id) {
+  wallet = "";
   active = id;
   detail.dataset.snapshot = "";
   show(heading("Item record") + "<p>Loading trace…</p>");
   try {
-    await refresh(true);
+    const snap = await api("snapshot", { economy: eco, id });
+    if (!data || active !== id || !detail.open) return;
+    data = {
+      ...data,
+      items: snap.items,
+      family: snap.family,
+      trace: snap.trace,
+      edits: snap.edits,
+      events: [...snap.events, ...data.events.slice(0, 12)],
+    };
   } catch {
     if (detail.open)
       show(heading("Unavailable") + "<p>Refresh the ledger and try again.</p>");
@@ -665,7 +789,7 @@ async function inspect(id) {
         icon("copy") +
         "</button>",
     ) +
-    line("Current holder", mono(x.holder || "—")) +
+    line("Current holder", walletLink(x.holder)) +
     line("Original holder", mono(x.original)) +
     line("Version", esc(x.version)) +
     line("Definition", esc(x.def + " · v" + x.edition)) +
@@ -762,7 +886,7 @@ function select(row) {
   const x = records[Number(row.dataset.click)];
   if (!x) return;
   if (page === "holders") {
-    navigate("items", "holder:" + x.holder);
+    openWallet(x.holder);
     return;
   }
   if (page === "catalog") {
@@ -779,7 +903,9 @@ function select(row) {
           .filter(([, v]) => v != null)
           .map(([k, v]) => line(title(k), esc(k === "at" ? date(v) : v)))
           .join("") +
-        (data.items.some((i) => i.id === id)
+        (["mint", "reverse", "quarantine", "annotate", "record"].includes(
+          x.action,
+        )
           ? '<div class="end row"><button data-item="' +
             esc(id) +
             '">Inspect item</button></div>'
@@ -790,6 +916,7 @@ function select(row) {
   inspect(x.id);
 }
 $("#rows").onclick = (e) => {
+  if (e.target.closest("[data-wallet]")) return;
   const row = e.target.closest("tr[data-click]");
   if (row) select(row);
 };
@@ -799,6 +926,7 @@ $("#rows").onkeydown = (e) => {
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
+  if (b.dataset.wallet) return openWallet(b.dataset.wallet);
   if (b.hasAttribute("data-close")) {
     e.preventDefault();
     if (!busy) b.closest("dialog").close();
@@ -988,8 +1116,34 @@ function change(action, x) {
   };
   edit.showModal();
 }
-function transaction(x) {
+async function transaction(x) {
   active = "";
+  wallet = "";
+  show(heading("Transaction") + "<p>Loading receipt…</p>");
+  const selected = eco;
+  let neighbors = [];
+  try {
+    neighbors = await api("browse", {
+      economy: eco,
+      action: "event",
+      id: x.hash,
+    });
+    if (x.id || x.subject) {
+      const snap = await api("snapshot", {
+        economy: eco,
+        id: x.id || x.subject,
+      });
+      neighbors.push(...snap.events);
+      if (detail.open && selected === eco) data.items = snap.items;
+    }
+  } catch {
+    if (detail.open) show(heading("Could not load transaction"));
+    return;
+  }
+  if (!detail.open || selected !== eco) return;
+  data.events = [
+    ...new Map([...data.events, ...neighbors].map((v) => [v.hash, v])).values(),
+  ];
   const item = data.items.find((i) => i.id === (x.id || x.subject)),
     prior = data.events.find((e) => e.hash === x.previous),
     next = data.events.find((e) => e.previous === x.hash),
@@ -1003,7 +1157,10 @@ function transaction(x) {
     line("Event hash", mono(x.hash)) +
     line("Transaction", mono(x.tx)) +
     line("Operation", mono(x.op)) +
-    line("Account", mono(x.actor)) +
+    line("Account", walletLink(x.actor)) +
+    (x.action === "asset.transfer"
+      ? line("Recipient", walletLink(x.destination))
+      : "") +
     line("Recorded", date(x.at)) +
     line("Payload", mono(x.payload)) +
     line("Previous", eventButton(prior) || "Genesis") +
@@ -1018,6 +1175,8 @@ function transaction(x) {
       eventButton(data.events.find((e) => e.op === x.prior)),
     );
   if (reverse) html += line("Reversed by", eventButton(reverse));
+  if (x.action === "asset.transfer" && x.op.startsWith("sim_swap_"))
+    html += line("Swap", mono(x.op.slice(0, -2)));
   if (item)
     html +=
       '<div class="row end"><button data-item="' +
@@ -1047,6 +1206,14 @@ document.addEventListener("click", (e) => {
   if (b) {
     const x = data.events.find((x) => x.hash === b.dataset.event);
     if (x) transaction(x);
+    else {
+      api("browse", { economy: eco, action: "event", id: b.dataset.event })
+        .then((events) => {
+          const hit = events.find((v) => v.hash === b.dataset.event);
+          if (hit) transaction(hit);
+        })
+        .catch(() => toast("Event unavailable"));
+    }
   }
 });
 $("#define").onclick = () => change("define", {});
@@ -1060,7 +1227,7 @@ document.addEventListener("keydown", (e) => {
     !e.target.matches("input,textarea")
   ) {
     e.preventDefault();
-    navigate("overview");
+    if (page !== "overview") navigate("overview");
     $("#find").focus();
   }
 });
@@ -1068,13 +1235,19 @@ $("#finder").onsubmit = async (e) => {
   e.preventDefault();
   const q = $("#find").value.trim().toLowerCase();
   if (!q) return;
+  if (/^[1-9]\d{0,18}$/.test(q)) return openWallet(q);
   const choices = Array.from($("#economy").options),
     matches = [];
   active = "";
   show(heading("Searching chains…"));
   try {
     for (const opt of choices) {
-      const snap = await api("snapshot", { economy: opt.value });
+      const [items, events, baseData] = await Promise.all([
+        api("browse", { economy: opt.value, action: "search", value: q }),
+        api("browse", { economy: opt.value, action: "activity", value: q }),
+        opt.value === eco ? data : api("snapshot", { economy: opt.value }),
+      ]);
+      const snap = { items, events, catalog: baseData.catalog };
       for (const [kind, rows] of [
         ["Item", snap.items],
         ["Transaction", snap.events],
@@ -1112,7 +1285,7 @@ $("#finder").onsubmit = async (e) => {
     if (!detail.open) return;
     matches.sort((a, b) => Number(b.exact) - Number(a.exact));
     show(
-      heading(matches.length + " results") +
+      heading("Top matches · " + matches.length) +
         "<p>All connected chains · " +
         esc(q) +
         "</p>" +
@@ -1156,6 +1329,151 @@ $("#finder").onsubmit = async (e) => {
   }
 };
 
+function walletLink(id) {
+  return id
+    ? '<button class="link" data-wallet="' +
+        esc(id) +
+        '">' +
+        esc(id) +
+        "</button>"
+    : "—";
+}
+let walletBusy = false;
+async function openWallet(id, update = false) {
+  if (!update) {
+    active = "";
+    wallet = id;
+    show(
+      heading("Wallet · " + id) +
+        '<div id="balance">Loading holdings…</div><input type="search" id="walletSearch" placeholder="Filter by item, serial or ID" aria-label="Filter wallet"><div id="bag"></div>',
+    );
+  }
+  const owner = eco;
+  try {
+    const items = await api("browse", {
+      economy: eco,
+      action: "wallet",
+      actor: id,
+    });
+    if (wallet !== id || eco !== owner || !detail.open) return;
+    const filter = $("#walletSearch");
+    function draw() {
+      const q = filter.value.toLowerCase().trim();
+      const shown = items.filter(
+        (x) =>
+          !q ||
+          [x.name, x.id, x.def, "#" + x.serial].some((k) =>
+            k.toLowerCase().includes(q),
+          ),
+      );
+      $("#balance").textContent =
+        (q ? shown.length + " of " : "") +
+        items.length +
+        " owned items · " +
+        new Set(items.map((x) => x.def)).size +
+        " types · " +
+        eco;
+      $("#bag").innerHTML =
+        shown
+          .map(
+            (x) =>
+              '<button data-item="' +
+              esc(x.id) +
+              '">' +
+              badge(x) +
+              (x.custody === "quarantined"
+                ? pill(x.custody)
+                : x.escrow
+                  ? "<small>In escrow</small>"
+                  : x.leased
+                    ? "<small>Leased</small>"
+                    : "") +
+              "<b>#" +
+              esc(x.serial) +
+              "</b><code>" +
+              esc(x.id) +
+              "</code></button>",
+          )
+          .join("") || "<p>No owned items found in this economy.</p>";
+    }
+    filter.oninput = draw;
+    draw();
+  } catch {
+    if (wallet === id && $("#balance"))
+      $("#balance").textContent = "Wallet unavailable. Retrying…";
+  }
+}
+setInterval(async () => {
+  if (wallet && detail.open && !walletBusy && !document.hidden && !edit.open) {
+    walletBusy = true;
+    try {
+      await openWallet(wallet, true);
+    } finally {
+      walletBusy = false;
+    }
+  }
+}, 2500);
+$("#pause").onclick = () => {
+  paused = !paused;
+  $("#pause").textContent = paused ? "Resume" : "Pause";
+  table();
+};
+async function updateFeed() {
+  if (
+    feedBusy ||
+    paused ||
+    busy ||
+    !token ||
+    !data ||
+    page !== "overview" ||
+    detail.open ||
+    edit.open ||
+    document.hidden ||
+    !$("#gate").hidden ||
+    $("#rows").matches(":hover") ||
+    $("#rows").contains(document.activeElement)
+  )
+    return;
+  const owner = eco;
+  feedBusy = true;
+  try {
+    const events = await api("browse", {
+      economy: owner,
+      action: "feed",
+      id: data.events[0]?.hash || "",
+    });
+    if (
+      !data ||
+      !events.length ||
+      owner !== eco ||
+      page !== "overview" ||
+      paused ||
+      detail.open ||
+      edit.open ||
+      $("#rows").matches(":hover") ||
+      $("#rows").contains(document.activeElement) ||
+      events[0].hash === data.events[0]?.hash
+    )
+      return;
+    data.events = events;
+    table();
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const first = $("#rows tbody tr");
+      first?.animate(
+        [
+          { transform: "translateY(-8px)", backgroundColor: "#c8f6e3" },
+          { transform: "translateY(0)", backgroundColor: "#fff" },
+        ],
+        { duration: 210, easing: "ease-out" },
+      );
+    }
+  } catch {
+    if (token) $("#health").textContent = "Reconnecting…";
+  } finally {
+    feedBusy = false;
+  }
+}
+setInterval(updateFeed, 250);
 function age(at) {
   const secs = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 1000));
   return secs < 60
@@ -1173,4 +1491,11 @@ function acceptLink() {
   if (/^\d{13}\.[0-9a-f]{64}$/i.test(ticket)) signIn(ticket);
 }
 window.addEventListener("hashchange", acceptLink);
-acceptLink();
+if (location.hash) acceptLink();
+else {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(sessionKey));
+    if (saved?.token && saved.deadline > Date.now()) signIn(null, saved);
+    else sessionStorage.removeItem(sessionKey);
+  } catch {}
+}
