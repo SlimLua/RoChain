@@ -135,7 +135,7 @@ function lock() {
   $("#toast").hidden = true;
   $("#find").value = "";
   $("#pulse").replaceChildren();
-  $("#code").focus();
+  for (const k of ["history", "streams"]) $("#" + k).replaceChildren();
 }
 async function api(path, body = {}) {
   const auth = token;
@@ -155,7 +155,7 @@ async function api(path, body = {}) {
     lock();
     throw Error(
       path === "login"
-        ? "Check your launch code."
+        ? "Link expired or already used. Open RoChain again."
         : "Session ended. Sign in again.",
     );
   }
@@ -169,35 +169,25 @@ async function api(path, body = {}) {
     );
   return r.status === 204 ? null : r.json();
 }
-$("#login").onsubmit = async (ev) => {
-  ev.preventDefault();
-  $("#error").textContent = "";
-  $("#login button").disabled = true;
+async function signIn(code) {
+  $("#error").textContent = "Opening your economy…";
   try {
-    const code = $("#code").value.trim();
-    $("#code").value = "";
     token = (await api("login", { code })).token;
     deadline = Date.now() + 1800000;
     const choices = await api("economies");
     if (!choices.length) throw Error("No development economies available.");
-    $("#economy").replaceChildren(
-      ...choices.map(
-        (x) => new Option(x, x),
-      ),
-    );
+    $("#economy").replaceChildren(...choices.map((x) => new Option(x, x)));
     eco = choices[0];
     await refresh(true);
     navigate("overview");
     $("#gate").hidden = true;
     $("#shell").hidden = false;
-    drawArt();
+    $("#error").textContent = "";
   } catch (e) {
     lock();
     $("#error").textContent = e.message;
-  } finally {
-    $("#login button").disabled = false;
   }
-};
+}
 $("#logout").onclick = async () => {
   try {
     await api("logout");
@@ -322,7 +312,7 @@ async function refresh(strict = false) {
 function checkExpiry() {
   if (token && Date.now() >= deadline) {
     lock();
-    $("#error").textContent = "Session expired. Enter your launch code again.";
+    $("#error").textContent = "Session expired. Open RoChain again.";
   }
 }
 document.addEventListener("visibilitychange", checkExpiry);
@@ -360,7 +350,15 @@ function eventLabel(x) {
 function render() {
   if (!data) return;
   const home = page === "overview";
-  for (let id of ["hero", "stats", "charts", "pulse"])
+  for (let id of [
+    "hero",
+    "stats",
+    "charts",
+    "pulse",
+    "history",
+    "streams",
+    "activityTitle",
+  ])
     $("#" + id).hidden = !home;
   $(".heading").hidden = home;
   $("#columns").classList.toggle("split", home);
@@ -370,22 +368,24 @@ function render() {
       ["activity", "Transactions", new Set(data.events.map((x) => x.tx)).size],
       ["items", "Items minted", data.items.length],
       ["holders", "Active holders", new Set(held.map((i) => i.holder)).size],
-      ["catalog", "Ledger streams", data.streams.length],
+      ["catalog", "Item types", new Set(data.catalog.map((x) => x.def)).size],
     ]
       .map(
         ([k, t, n]) =>
-          "<div>" +
+          '<button data-page="' +
+          k +
+          '">' +
           icon(k) +
           "<span>" +
           t +
           "</span><strong>" +
           n.toLocaleString() +
-          "</strong></div>",
+          "</strong></button>",
       )
       .join("");
-    const recent = data.events.slice(0, 7);
+    const recent = data.events.slice(0, 6);
     $("#charts").innerHTML =
-      '<div class="row"><h2>Latest chain events</h2><div class="grow"></div><small>Sequence per stream</small></div><div class="rail">' +
+      '<div class="row"><h2>Latest events</h2><div class="grow"></div><small></small></div><div class="rail">' +
       (recent
         .map(
           (x, i) =>
@@ -399,34 +399,62 @@ function render() {
             esc(eventLabel(x)) +
             "</small></span></button>",
         )
-        .join("") ||
-        "<p>Waiting for the first ledger event. Issue an item or press Play in Studio.</p>") +
+        .join("") || "<p>Issue an item to start the chain.</p>") +
       "</div>";
     const bins = data.hours,
-      max = Math.max(1, ...bins.map((b) => b.total));
-    $("#pulse").innerHTML =
-      '<div class="row"><h2>Network pulse</h2><div class="grow"></div><small>24 hours</small></div><strong>' +
-      bins.reduce((a, b) => a + b.total, 0) +
-      '</strong> committed events<svg class="hist" viewBox="0 0 288 76">' +
-      bins
+      peak = Math.max(1, ...bins.map((b) => b.total));
+    const points = bins.map((b, i) => [
+      i * 30 + 6,
+      108 - (b.total * 94) / peak,
+    ]);
+    const path = points.map((p) => p.join(",")).join(" ");
+    $("#history").innerHTML =
+      '<div class="row"><h2>Event history</h2><div class="grow"></div><small>Events per hour · 24h</small></div><svg viewBox="0 0 702 120" class="plot"><defs><linearGradient id="area" x2="0" y2="1"><stop stop-color="#2681ff" stop-opacity=".2"/><stop offset="1" stop-color="#2681ff" stop-opacity=".01"/></linearGradient></defs><path d="M6 14H696 M6 61H696 M6 108H696" stroke="#edf0f3"/><polygon fill="url(#area)" points="6,108 ' +
+      path +
+      ' 696,108"/><polyline fill="none" stroke="#1776ed" stroke-width="2" points="' +
+      path +
+      '"/>' +
+      points
         .map(
-          (b, i) =>
-            '<rect x="' +
-            i * 12 +
-            '" y="' +
-            (74 - Math.max(3, (b.total * 70) / max)) +
-            '" width="8" height="' +
-            Math.max(3, (b.total * 70) / max) +
-            '" rx="2" fill="' +
-            (b.total ? "#9b86ff" : "#35405c") +
-            '"><title>' +
-            date(b.at) +
+          ([x, y], i) =>
+            '<circle cx="' +
+            x +
+            '" cy="' +
+            y +
+            '" r="5"><title>' +
+            date(bins[i].at) +
             " · " +
-            b.total +
-            "</title></rect>",
+            bins[i].total +
+            " events</title></circle>",
         )
         .join("") +
-      "</svg><h2>Ledger streams</h2>" +
+      '</svg><div class="axis"><small>23h ago</small><small>12h ago</small><small>Now</small></div>';
+    $("#pulse").innerHTML =
+      "<h2>Network pulse</h2>" +
+      [
+        ["Events · 24h", bins.reduce((a, b) => a + b.total, 0)],
+        [
+          "Items in existence",
+          data.items.filter((x) => x.custody !== "burned").length,
+        ],
+        ["Held items", held.length],
+        [
+          "Quarantined",
+          data.items.filter((x) => x.custody === "quarantined").length,
+        ],
+        ["Ledger streams", data.streams.length],
+      ]
+        .map(
+          ([k, v]) =>
+            '<div class="reading">' +
+            k +
+            "<b>" +
+            v.toLocaleString() +
+            "</b></div>",
+        )
+        .join("");
+    $("#streams").innerHTML =
+      "<h2>Ledger streams</h2>" +
       (data.streams
         .map(
           (s) =>
@@ -509,6 +537,15 @@ function table() {
       ];
       break;
     case "overview":
+      source = data.events;
+      headings = ["Tx hash", "Action", "Account", "Age"];
+      cells = (x) => [
+        mono(x.hash.slice(0, 6) + "…" + x.hash.slice(-4)),
+        esc(eventLabel(x)),
+        mono(x.actor),
+        age(x.at),
+      ];
+      break;
     case "activity":
       source = data.events;
       headings = ["Hash", "Action", "Account", "Status", "Time"];
@@ -1004,6 +1041,8 @@ function transaction(x) {
   if ($("#reverse")) $("#reverse").onclick = () => change("reverse", item);
 }
 document.addEventListener("click", (e) => {
+  const card = e.target.closest("[data-page]");
+  if (card) navigate(card.dataset.page);
   const b = e.target.closest("[data-event]");
   if (b) {
     const x = data.events.find((x) => x.hash === b.dataset.event);
@@ -1116,150 +1155,22 @@ $("#finder").onsubmit = async (e) => {
       show(heading("Search unavailable") + "<p>Refresh and try again.</p>");
   }
 };
-function drawArt() {
-  for (const canvas of document.querySelectorAll("canvas")) {
-    if (!canvas.clientWidth) continue;
-    canvas.width = 1440;
-    canvas.height = 640;
-    const c = canvas.getContext("2d");
-    c.scale(2, 2);
-    let seed = 117;
-    function random() {
-      seed = (seed * 16807) % 2147483647;
-      return seed / 2147483647;
-    }
-    function poly(points, fill, stroke, width = 1) {
-      c.beginPath();
-      points.forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y)));
-      if (fill) {
-        c.closePath();
-        c.fillStyle = fill;
-        c.fill();
-      }
-      if (stroke) {
-        c.strokeStyle = stroke;
-        c.lineWidth = width;
-        c.stroke();
-      }
-    }
-    for (let i = -16; i < 30; i++) {
-      for (const d of [-1, 1])
-        poly(
-          [
-            [0, i * 27],
-            [720, i * 27 + d * 360],
-          ],
-          null,
-          "#617fe820",
-        );
-    }
-    for (let i = 0; i < 300; i++) {
-      c.fillStyle = random() > 0.5 ? "#8edaff77" : "#9876fa77";
-      c.fillRect(random() * 720, random() * 320, random() * 2, 1.6);
-    }
-    function cube(x, y, s, hue, alpha) {
-      c.save();
-      c.globalAlpha = alpha;
-      c.translate(x, y);
-      c.scale(s, s);
-      const tone = (l, a = 1) => "hsla(" + hue + ",100%," + l + "%," + a + ")";
-      const g = c.createRadialGradient(0, 0, 2, 0, 0, 158);
-      g.addColorStop(0, tone(62, 0.7));
-      g.addColorStop(1, tone(45, 0));
-      c.fillStyle = g;
-      c.fillRect(-160, -160, 320, 320);
-      const A = [0, -94],
-        B = [90, -49],
-        C = [0, -4],
-        D = [-90, -49],
-        E = [0, 94],
-        F = [90, 49],
-        G = [-90, 49];
-      for (const [face, l] of [
-        [[D, C, E, G], 36],
-        [[B, C, E, F], 19],
-        [[A, B, C, D], 58],
-      ]) {
-        const gradient = c.createLinearGradient(-60, -75, 50, 60);
-        gradient.addColorStop(0, tone(l + 24));
-        gradient.addColorStop(0.52, tone(l));
-        gradient.addColorStop(1, tone(l + 5));
-        poly(face, gradient, tone(84), 1.3);
-        const lerp = (u, v, t) => u.map((n, j) => n + (v[j] - n) * t);
-        for (let j = 0; j < 2; j++)
-          for (let k = 1; k < 10; k++) {
-            let t = k / 10;
-            poly(
-              [
-                lerp(face[j], face[(j + 1) % 4], t),
-                lerp(face[(j + 3) % 4], face[(j + 2) % 4], t),
-              ],
-              null,
-              tone(94, 0.24),
-              0.6,
-            );
-          }
-      }
-      c.shadowColor = tone(74);
-      c.shadowBlur = 15;
-      for (const dy of [0, 6, 67, 74])
-        poly(
-          [
-            [-90, -49 + dy],
-            [0, -4 + dy],
-            [90, -49 + dy],
-          ],
-          null,
-          tone(90),
-          dy === 67 ? 3 : 1.4,
-        );
-      poly(
-        [
-          [0, -76],
-          [54, -49],
-          [0, -22],
-          [-54, -49],
-        ],
-        tone(30, 0.45),
-        tone(91),
-        2,
-      );
-      poly(
-        [
-          [0, -64],
-          [30, -49],
-          [0, -34],
-          [-30, -49],
-        ],
-        tone(91),
-      );
-      c.restore();
-    }
-    for (let i = 0; i < 18; i++)
-      cube(
-        110 + random() * 600,
-        random() * 320,
-        0.035 + random() * 0.1,
-        210 + random() * 65,
-        0.6,
-      );
-    for (let j = 0; j < 4; j++)
-      poly(
-        [
-          [5, 290 + j * 6],
-          [375, 105 + j * 6],
-          [568, 202 + j * 6],
-          [720, 126 + j * 6],
-        ],
-        null,
-        j === 1 ? "#98ebff" : "#876aff",
-        1.4,
-      );
-    cube(180, 203, 0.42, 206, 0.9);
-    cube(578, 210, 0.65, 201, 0.95);
-    cube(376, 149, 1.2, 250, 1);
-    cube(546, 56, 0.22, 263, 0.9);
-    cube(262, 266, 0.17, 210, 0.9);
-  }
+
+function age(at) {
+  const secs = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 1000));
+  return secs < 60
+    ? secs + "s"
+    : secs < 3600
+      ? Math.floor(secs / 60) + "m"
+      : secs < 86400
+        ? Math.floor(secs / 3600) + "h"
+        : Math.floor(secs / 86400) + "d";
 }
-drawArt();
+function acceptLink() {
+  if (!location.hash) return;
+  const ticket = location.hash.slice(1);
+  window.history.replaceState(null, "", location.pathname);
+  if (/^\d{13}\.[0-9a-f]{64}$/i.test(ticket)) signIn(ticket);
+}
+window.addEventListener("hashchange", acceptLink);
+acceptLink();

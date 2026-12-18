@@ -9,22 +9,17 @@
   </head>
   <body>
     <section id="gate">
-      <canvas id="loginart"></canvas>
-      <form id="login">
+      <div id="login">
         <div class="brand"></div>
-        <h1>Owner sign-in</h1>
-        <p>Enter the private code from your RoChain launcher.</p>
-        <label
-          >Owner code<input
-            id="code"
-            placeholder="Paste your launch code"
-            autocomplete="off"
-            type="password"
-            required /></label
-        ><button class="primary">Open explorer</button>
+        <h1>Open Explorer</h1>
+        <p>
+          Double-click <b>Open RoChain.cmd</b> in your RoChain folder to open
+          your local session.
+        </p>
+        <p>Leave the launcher running to keep your sandbox data.</p>
         <p id="error" role="alert"></p>
-        <small>Local access only · 30 minute session</small>
-      </form>
+        <small>Local access · 30 minute session</small>
+      </div>
     </section>
     <div id="shell" hidden>
       <header>
@@ -37,12 +32,8 @@
       </header>
       <main>
         <div id="hero">
-          <canvas id="art"></canvas>
           <section>
-            <div class="label">
-              <i></i> PRIVATE NETWORK <span>/</span> OWNER ACCESS
-            </div>
-            <h1>RoChain <em>Explorer</em></h1>
+            <h1>ROCHAIN EXPLORER <em>Item ownership &amp; activity</em></h1>
             <form id="finder">
               <input
                 id="find"
@@ -56,10 +47,6 @@
                 id="go"
               ></button>
             </form>
-            <div class="hint">
-              Search all connected chains <span>·</span> Press <kbd>/</kbd> to
-              focus
-            </div>
           </section>
         </div>
         <div id="content">
@@ -79,7 +66,7 @@
             </div>
           </div>
           <div id="stats"></div>
-          <div id="charts"></div>
+          <h2 id="activityTitle">Onchain activity</h2>
           <div id="columns">
             <section id="panel">
               <div class="row controls">
@@ -104,6 +91,9 @@
               </div>
             </section>
             <section id="pulse"></section>
+            <section id="charts"></section>
+            <section id="streams"></section>
+            <section id="history"></section>
           </div>
           <footer>
             Local development database · Closing the launcher discards these

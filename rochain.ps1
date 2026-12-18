@@ -1,11 +1,18 @@
 #requires -Version 7.2
-param([ValidateSet('dev','demo')][string]$Action = 'demo')
+param([ValidateSet('explorer','open','dev','demo')][string]$Action = 'demo')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'The local launcher requires Windows x64.'
 }
 . "$PSScriptRoot\scripts\tools.ps1"
+
+. "$PSScriptRoot/scripts/explorer.ps1"
+if ($Action -eq 'explorer') {
+    $Action = 'dev'
+    if ((Test-Path -LiteralPath $ownerFile) -and (Get-Process -Name owner -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$PSScriptRoot\.local\run-*\owner.exe" })) { $Action = 'open' }
+}
+if ($Action -eq 'open') { Open-RoChainExplorer; return }
 
 function Get-FreePort {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -47,10 +54,10 @@ function Start-OwnerConsole {
     $ownerExe = Join-Path $work 'owner.exe'
     go.exe build -buildvcs=false -mod=readonly -o $ownerExe ./backend/cmd/owner
     if ($LASTEXITCODE -ne 0) { throw 'Owner console build failed' }
-    $code = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16))
+    $ownerKey = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
     $prev = $env:ROCHAIN_OWNER_DIGEST
     try {
-        $env:ROCHAIN_OWNER_DIGEST = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($code)))
+        $env:ROCHAIN_OWNER_DIGEST = $ownerKey
         $proc = Start-Process -FilePath $ownerExe -WindowStyle Hidden -PassThru -RedirectStandardError "$work/owner.log"
     } finally {
         $env:ROCHAIN_OWNER_DIGEST = $prev
@@ -59,9 +66,14 @@ function Start-OwnerConsole {
         $proc.Dispose()
         throw 'Owner console could not start. Check that 127.0.0.1:18742 is free.'
     }
-    Write-Host 'Owner dashboard  http://127.0.0.1:18742/rochain/admin'
-    Write-Host "Private owner code  $code"
-    Write-Host 'Keep this window private. The code expires when this launcher stops.'
+    try {
+        $protected = ConvertFrom-SecureString (ConvertTo-SecureString $ownerKey -AsPlainText -Force)
+        Set-Content -NoNewline -LiteralPath $ownerFile -Value $protected
+        Write-Host 'Reopen with Open RoChain.cmd while this launcher is running.'
+        Open-RoChainExplorer
+    } catch {
+        Write-Warning $_.Exception.Message
+    }
     return $proc
 }
 
@@ -115,6 +127,7 @@ try {
         if ($null -ne $ownerProcess) {
             if (!$ownerProcess.HasExited) { Stop-Process -InputObject $ownerProcess; $ownerProcess.WaitForExit() }
             $ownerProcess.Dispose()
+            Remove-Item -LiteralPath $ownerFile -Force -ErrorAction SilentlyContinue
         }
         if (Test-Path -LiteralPath "$data\postmaster.pid") { Stop-LocalDatabase }
         if (Test-Path -LiteralPath $work) {

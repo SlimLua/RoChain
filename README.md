@@ -36,7 +36,7 @@ First run downloads pinned Go and PostgreSQL archives, verifies their hashes and
 
 ## Explore a rare drop
 
-Run `.\rochain.ps1 dev`, open the [local Explorer](http://127.0.0.1:18742/rochain/admin) and enter the private code printed in your terminal. Issue two Sky Shards to account 91001. Look up the account, inspect each serial and reverse one eligible grant. Compare **In existence** with **Total minted** in Catalog. [Explorer walkthrough](docs/owner-dashboard.md)
+Double-click **Open RoChain.cmd** on Windows. It starts the local sandbox or reopens the running one in your default browser. Keep the terminal open. Issue two Sky Shards to account 91001. Look up the account, inspect each serial and reverse one eligible grant. Compare **In existence** with **Total minted** in Catalog. [Explorer walkthrough](docs/owner-dashboard.md)
 
 ## What happens when things go wrong?
 

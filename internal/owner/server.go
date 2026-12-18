@@ -2,15 +2,19 @@ package owner
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"io"
 	"net/http"
 	"rochain/internal/integrity"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,6 +32,7 @@ type console struct {
 	token          string
 	expires, reset time.Time
 	attempts       int
+	lastLogin      int64
 }
 
 func Handler(db *pgxpool.Pool, digest [32]byte) http.Handler { return &console{db: db, key: digest} }
@@ -45,9 +50,14 @@ func (c *console) authenticate(w http.ResponseWriter, r *http.Request, route str
 			return false
 		}
 		var in struct{ Code string }
-		if decode(r, &in) == nil && len(in.Code) >= 32 {
-			sum := sha256.Sum256([]byte(in.Code))
-			if subtle.ConstantTimeCompare(sum[:], c.key[:]) == 1 {
+		if decode(r, &in) == nil {
+			stamp, sig, _ := strings.Cut(in.Code, ".")
+			ms, err := strconv.ParseInt(stamp, 10, 64)
+			raw, bad := hex.DecodeString(sig)
+			mac := hmac.New(sha256.New, c.key[:])
+			mac.Write([]byte(stamp))
+			if err == nil && bad == nil && ms > c.lastLogin && ms <= now.UnixMilli() && ms > now.Add(-time.Minute).UnixMilli() && hmac.Equal(raw, mac.Sum(nil)) {
+				c.lastLogin = ms
 				c.attempts = 0
 				c.token = rand.Text() + rand.Text()
 				c.expires = now.Add(30 * time.Minute)

@@ -4,8 +4,8 @@
 
 ## Open Explorer
 
-1. Run `.\rochain.ps1 dev` from PowerShell 7.2+ on Windows x64. Keep the terminal open.
-2. Open the local dashboard above. Paste the **Private owner code** printed in that window. Keep the console private and exclude its output from recordings and logs.
+1. Double-click **Open RoChain.cmd** on Windows with PowerShell 7.2+ installed. You can also run `.\rochain.ps1 explorer`.
+2. Explorer opens in your default browser. Keep the terminal open. Use the same shortcut after a reload, sign-out or session timeout.
 3. Select Issue item and grant one Sky Shard to a synthetic account such as 91001. Each serialized unit has its own row.
 4. The browser checks for changes every five seconds while visible. The **Refresh** control requests current data. The browser labels stale data when the service fails to respond.
 5. Sign out, then press Ctrl+C in the launcher. Stopping the launcher discards this sandbox, including owner edits and audit records.
@@ -36,6 +36,6 @@ Each write needs a reason, review and explicit confirmation. Matching retries re
 
 ## Access boundary
 
-The owner listener binds only to IPv4 loopback port 18742. The API defaults to port 8080. A random 128-bit code is created for each launcher run. The owner process receives a digest. Anyone who sees that code can sign in until the launcher stops. This is possession-based local access, with no external identity provider. A new sign-in invalidates the previous session. Sessions expire after 30 minutes. The browser holds the session token in memory only. Reloading requires signing in again.
+The owner listener binds only to IPv4 loopback port 18742. The API defaults to port 8080. The launcher creates a new signing key for each run. Windows protects the local key file under your user account. The launcher opens a signed link valid for 60 seconds. Explorer removes the fragment and redeems it once. A successful sign-in invalidates earlier links and the previous session. The session lives in tab memory for 30 minutes.
 
-Use a trusted PC. Never expose either local port over a tunnel or port forward. If the code leaks, stop the launcher. Hosted deployments require separate identity and persistence controls.
+Use a trusted PC. Never expose either local port over a tunnel or port forward. Any process running as your Windows user can request access. An unused link can grant access during its short lifetime. Never share it or run this on a shared account. Stop the launcher if you suspect exposure. Hosted deployments require separate identity and persistence controls.
